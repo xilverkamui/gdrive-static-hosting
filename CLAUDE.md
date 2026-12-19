@@ -6,5 +6,5 @@
 - Keep `worker.js` a single dependency-free file so it can be pasted into the Cloudflare dashboard.
 - Security behavior is covered by tests (uniform 404, video/size blocking, session checks, hotlink rules). Do not weaken a guard without changing its test on purpose and saying so in the PR.
 - Public files must never expose directory listings; public 404 responses must stay identical for "missing", "folder", and "blocked".
-- README is in Indonesian (the owner is a beginner and works in Indonesian). Code comments and commit messages are in English.
+- README, code comments and commit messages are in English. The UI text served by the Worker is in Indonesian (the owner's working language).
 - Be explicit about what is tested with mocks versus verified on real Google/Cloudflare accounts. Nothing here has been verified against real accounts unless the PR says so.

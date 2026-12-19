@@ -1,102 +1,104 @@
 # gdrive-static-hosting
 
-Worker Cloudflare kecil untuk menyajikan **file kecil** dari folder Google Drive yang tetap **private**, lewat URL yang rapi dan stabil. Cocok untuk sertifikat (link di LinkedIn), CV, dan arsip stiker/emoji.
+A small Cloudflare Worker that serves **small files** from Google Drive folders that stay **private**, through clean and stable URLs. Built for things like course certificates (linked from LinkedIn), a CV, and an archive of stickers/emoji.
 
 ```
-https://files.domainanda.com/sertifikat/dale-carnegie.pdf
-https://files.domainanda.com/arsip/k7x2m9abcd34/cv.pdf
+https://files.yourdomain.com/certificates/dale-carnegie.pdf
+https://files.yourdomain.com/archive/k7x2m9abcd34/cv.pdf
 ```
 
-- Bukan hosting video. Video diblokir.
-- Satu Worker bisa melayani beberapa folder Drive (variabel `ROOTS`).
-- Ada UI untuk menelusuri folder dan menyalin URL, dilindungi password.
-- Tanpa dependency, satu file `worker.js`.
+- Not video hosting. Videos are blocked.
+- One Worker can serve several Drive folders (the `ROOTS` variable).
+- A password-protected UI lets you browse folders and copy URLs.
+- No dependencies, a single `worker.js` file.
 
-> **Status:** dites dengan Google Drive tiruan (`npm test`). Belum diuji dengan akun Google dan Cloudflare asli. Uji sungguhan ada di tahap setup di bawah.
+> **Status:** tested against a mocked Google Drive (`npm test`). Not yet tested with real Google and Cloudflare accounts. The real test happens during the setup below.
 
-## Cara kerja
+## How it works
 
-| Zona | URL | Akses |
+| Zone | URL | Access |
 |---|---|---|
-| File publik | `/<alias>/<path/ke/file>` | Terbuka kalau path-nya persis. URL folder, path yang tidak ada, video, file terlalu besar: semuanya **404 yang sama**. Tidak ada daftar isi folder. |
-| UI | `/_ui/` | Login password. Menampilkan semua folder (termasuk folder acak), tombol **Copy link**, dan pembuat nama folder acak. |
+| Public files | `/<alias>/<path/to/file>` | Open if the path is exact. Folder URLs, missing paths, videos and oversized files all return the **same 404**. There is no directory listing. |
+| UI | `/_ui/` | Password login. Shows every folder (including random-named ones), a **Copy link** button, and a random folder name generator. |
 | Robots | `/robots.txt` | `Disallow: /` |
 
-`<alias>` adalah nama pendek untuk satu folder Drive, diatur di variabel `ROOTS`. Alias dipetakan ke **folder ID**, jadi Anda boleh mengganti nama atau memindah folder root di Drive tanpa merusak URL yang sudah dipakai.
+`<alias>` is a short name for one Drive folder, defined in the `ROOTS` variable. Aliases map to **folder IDs**, so you can rename or move a root folder in Drive without breaking URLs you already use.
 
-## Model keamanan (baca ini)
+The UI itself is in Indonesian.
 
-- **URL = kunci.** Siapa pun yang tahu URL file bisa membukanya. Untuk file sensitif (misalnya CV) taruh di **folder dengan nama acak**, buat lewat UI (12 karakter, ~60 bit). Untuk mencabut akses: ganti nama folder itu di Drive, URL lama langsung mati.
-- File di path biasa (`/sertifikat/nama.pdf`) bisa ditebak. Itu pilihan sadar untuk file yang memang boleh publik.
-- `noindex` dan `robots.txt` hanya meminta mesin pencari untuk tidak mengindeks. Itu bukan pengaman.
-- **Password UI** adalah satu lapis. Pakai password panjang dan acak. Setelah salah password ada jeda 1 detik. Untuk lapisan tambahan, pasang Cloudflare Access di depan path `/_ui/*`.
-- **Hotlink protection** (opsional, mati secara default): isi `ALLOWED_HOSTS` supaya gambar/skrip/CSS yang di-*embed* dari situs lain ditolak (403). Kunjungan langsung (klik link di LinkedIn, buka di browser) **tidak pernah diblokir**. Ini penghalang, bukan keamanan: klien non-browser bisa memalsukan header.
-- HTML dan SVG disajikan apa adanya (bisa menjalankan skrip). Aman selama hanya Anda yang mengisi folder. **Pakai subdomain khusus** (mis. `files.`) supaya tidak berbagi cookie dengan situs utama.
-- Satu Worker dan satu akun Google melayani semua root. Jangan campur arsip pribadi dengan file kantor.
+## Security model (please read)
+
+- **The URL is the key.** Anyone who knows a file's URL can open it. For sensitive files (a CV, for example) put them in a **randomly named folder**, generated in the UI (12 characters, about 60 bits). To revoke access, rename that folder in Drive and the old URL stops working immediately.
+- Files at ordinary paths (`/certificates/name.pdf`) can be guessed. That is a deliberate trade-off for files that are fine to be public.
+- `noindex` and `robots.txt` only ask search engines not to index files. They are not protection.
+- The **UI password** is a single layer. Use a long, random password. A wrong password adds a 1 second delay. For an extra layer, put Cloudflare Access in front of `/_ui/*`.
+- **Hotlink protection** (optional, off by default): set `ALLOWED_HOSTS` and images/scripts/CSS *embedded* from other sites are refused (403). Direct visits (clicking a link on LinkedIn, opening in a browser) are **never blocked**. This is a deterrent, not security: non-browser clients can fake the headers.
+- HTML and SVG are served as-is (they can run scripts). That is fine as long as only you fill the folders. **Use a dedicated subdomain** (for example `files.`) so it does not share cookies with your main site.
+- One Worker and one Google account serve every root. Do not mix personal archives with work files.
 
 ## Setup
 
-### 1. Akses Google Drive (sekali saja)
+### 1. Google Drive access (one time)
 
-Worker membaca Drive dengan OAuth refresh token (scope `drive.readonly`, hanya baca).
+The Worker reads Drive with an OAuth refresh token (scope `drive.readonly`, read-only).
 
-1. Di [Google Cloud Console](https://console.cloud.google.com/) pilih project (boleh memakai yang sudah ada), lalu aktifkan **Google Drive API**.
-2. **OAuth consent screen**: pastikan status publikasi **In production**. Kalau tetap *Testing*, refresh token kedaluwarsa dalam 7 hari. Aplikasi tanpa verifikasi akan menampilkan peringatan saat Anda mengizinkan, itu normal untuk pemakaian pribadi.
-3. **Credentials → Create credentials → OAuth client ID**, tipe *Web application*, tambahkan Authorized redirect URI: `https://developers.google.com/oauthplayground`. Catat **Client ID** dan **Client secret**. (Client yang sudah dipakai addon Nuvio boleh dipakai ulang, cukup tambahkan redirect URI itu.)
-4. Buka [OAuth Playground](https://developers.google.com/oauthplayground), klik ikon gerigi, centang **Use your own OAuth credentials**, isi Client ID dan secret.
-5. Di *Step 1* isi scope `https://www.googleapis.com/auth/drive.readonly`, klik **Authorize APIs**, masuk dengan akun Google yang punya akses ke folder Anda.
-6. Di *Step 2* klik **Exchange authorization code for tokens**, salin **Refresh token**.
+1. In the [Google Cloud Console](https://console.cloud.google.com/) pick a project (an existing one is fine) and enable the **Google Drive API**.
+2. **OAuth consent screen**: set the publishing status to **In production**. If it stays on *Testing*, the refresh token expires after 7 days. An unverified app shows a warning when you grant access; that is normal for personal use.
+3. **Credentials → Create credentials → OAuth client ID**, type *Web application*, and add this Authorized redirect URI: `https://developers.google.com/oauthplayground`. Note the **Client ID** and **Client secret**. (An OAuth client you already use for something else can be reused; just add that redirect URI.)
+4. Open the [OAuth Playground](https://developers.google.com/oauthplayground), click the gear icon, tick **Use your own OAuth credentials**, and enter the Client ID and secret.
+5. In *Step 1* enter the scope `https://www.googleapis.com/auth/drive.readonly`, click **Authorize APIs**, and sign in with the Google account that has access to your folders.
+6. In *Step 2* click **Exchange authorization code for tokens** and copy the **Refresh token**.
 
-Nama menu di Google bisa berubah. Intinya: scope `drive.readonly` dan refresh token yang bertahan lama.
+Google's menu names may change. What matters: the `drive.readonly` scope and a long-lived refresh token.
 
-Pastikan akun itu bisa membaca semua folder yang akan dipakai (share folder ke akun itu bila perlu). Folder ID ada di URL Drive: `https://drive.google.com/drive/folders/<FOLDER_ID>`.
+Make sure that account can read every folder you plan to use (share the folder with it if needed). A folder ID is in its Drive URL: `https://drive.google.com/drive/folders/<FOLDER_ID>`.
 
-### 2. Deploy Worker
+### 2. Deploy the Worker
 
-**Cara termudah (dashboard Cloudflare):** Workers & Pages → Create → Worker → buka editor, tempel isi `worker.js`, Deploy.
+**Easiest (Cloudflare dashboard):** Workers & Pages → Create → Worker → open the editor, paste the contents of `worker.js`, Deploy.
 
-**Atau dengan wrangler:** `npm i -g wrangler`, lalu `wrangler deploy`. Variabel non-rahasia taruh di `wrangler.toml` (lihat contoh di file itu) supaya tidak tertimpa saat deploy. Rahasia lewat `wrangler secret put NAMA`.
+**Or with wrangler:** `npm i -g wrangler`, then `wrangler deploy`. Keep non-secret variables in `wrangler.toml` (see the commented example in that file) so a deploy does not overwrite them. Set secrets with `wrangler secret put NAME`.
 
-### 3. Variabel Worker
+### 3. Worker variables
 
-| Nama | Jenis | Isi |
+| Name | Type | Value |
 |---|---|---|
-| `ROOTS` | Variable | JSON alias → folder ID, mis. `{"sertifikat":"1AbC...","arsip":"1XyZ..."}` |
+| `ROOTS` | Variable | JSON map of alias → folder ID, e.g. `{"certificates":"1AbC...","archive":"1XyZ..."}` |
 | `CLIENT_ID` | Variable | OAuth Client ID |
 | `CLIENT_SECRET` | **Secret** | OAuth Client secret |
-| `REFRESH_TOKEN` | **Secret** | Refresh token dari langkah 1 |
-| `UI_PASSWORD` | **Secret** | Password login UI (panjang, acak) |
-| `SESSION_SECRET` | **Secret** | String acak panjang untuk menandatangani cookie sesi |
-| `MAX_BYTES` | Variable, opsional | Batas ukuran file, default `26214400` (25 MB) |
-| `ALLOWED_HOSTS` | Variable, opsional | Domain yang boleh meng-embed file, dipisah koma. Kosong = hotlink protection mati |
-| `CACHE_TTL` | Variable, opsional | Detik. Cache path→file dan `Cache-Control`, default `3600` |
-| `SESSION_DAYS` | Variable, opsional | Lama sesi login, default `7` |
+| `REFRESH_TOKEN` | **Secret** | Refresh token from step 1 |
+| `UI_PASSWORD` | **Secret** | UI login password (long and random) |
+| `SESSION_SECRET` | **Secret** | Long random string used to sign session cookies |
+| `MAX_BYTES` | Variable, optional | Per-file size limit, default `26214400` (25 MB) |
+| `ALLOWED_HOSTS` | Variable, optional | Comma-separated domains allowed to embed files. Empty = hotlink protection off |
+| `CACHE_TTL` | Variable, optional | Seconds. Path→file cache and `Cache-Control`, default `3600` |
+| `SESSION_DAYS` | Variable, optional | Login session length, default `7` |
 
-Alias hanya boleh huruf, angka, `-` dan `_`, dan tidak boleh diawali `_`. Mengganti `UI_PASSWORD` atau `SESSION_SECRET` otomatis mengeluarkan semua sesi login.
+Aliases may only contain letters, digits, `-` and `_`, and must not start with `_`. Changing `UI_PASSWORD` or `SESSION_SECRET` signs everyone out.
 
 ### 4. Domain
 
-Pasang **Custom Domain** ke Worker, memakai subdomain khusus di domain yang dikelola Cloudflare (mis. `files.domainanda.com`). Lalu **matikan route `workers.dev`** supaya Worker tidak bisa diakses lewat alamat lain. Untuk link LinkedIn yang harus awet bertahun-tahun, URL di domain sendiri jauh lebih aman daripada `workers.dev`.
+Attach a **Custom Domain** to the Worker, using a dedicated subdomain of a domain managed in Cloudflare (for example `files.yourdomain.com`). Then **disable the `workers.dev` route** so the Worker cannot be reached through another address. For a LinkedIn link that must last for years, a URL on your own domain is much safer than `workers.dev`.
 
-## Pemakaian
+## Usage
 
-1. Taruh file di folder Drive (bisa dari HP).
-2. Buka `https://files.domainanda.com/_ui/`, masuk, telusuri folder, klik **Copy link**.
-3. Untuk file sensitif: di halaman awal UI klik **Buat** pada "Nama folder acak", buat folder dengan nama itu di Drive, taruh file di dalamnya, lalu salin link dari UI.
+1. Put files in a Drive folder (this works from a phone).
+2. Open `https://files.yourdomain.com/_ui/`, log in, browse to the folder, and click **Copy link**.
+3. For sensitive files: on the UI home page click **Buat** ("Create") under "Nama folder acak" (random folder name), create a folder with that name in Drive, put the file inside, then copy the link from the UI.
 
-## Perilaku yang perlu diketahui
+## Behavior worth knowing
 
-- Nama file dicocokkan lewat Drive. Kalau ada dua file bernama sama dalam satu folder, yang **terbaru** dipakai.
-- Google Docs/Sheets/Slides asli dan shortcut tidak didukung. Upload sebagai PDF/file biasa.
-- File yang diganti di Drive bisa tampil versi lama sampai `CACHE_TTL` habis (default 1 jam). Menurunkan `CACHE_TTL` mempercepat pembaruan, tetapi menambah panggilan ke Drive API.
-- Isi file tidak disimpan di cache Worker. Setiap unduhan memanggil Drive API. Cukup untuk pemakaian ringan, tidak untuk trafik besar.
-- Request `Range` diteruskan, jadi PDF besar bisa dibuka bertahap di browser.
-- UI selalu membaca Drive langsung (tanpa cache), jadi file baru langsung tampil.
+- File names are matched by Drive. If two files in one folder have the same name, the **newest** one is served.
+- Native Google Docs/Sheets/Slides and Drive shortcuts are not supported. Upload them as PDF or regular files.
+- A file replaced in Drive may keep showing the old version until `CACHE_TTL` expires (1 hour by default). Lowering `CACHE_TTL` makes updates appear sooner but adds Drive API calls.
+- File contents are not cached in the Worker. Every download calls the Drive API. That is fine for light use, not for heavy traffic.
+- `Range` requests are forwarded, so large PDFs can open progressively in the browser.
+- The UI always reads Drive directly (no cache), so new files show up immediately.
 
-## Pengembangan
+## Development
 
 ```
 npm test
 ```
 
-Butuh Node 20 atau lebih baru. Tes memakai Google Drive dan OAuth tiruan, tanpa akses jaringan. Lihat `CLAUDE.md` untuk aturan kontribusi.
+Requires Node 20 or newer. Tests use a mocked Google Drive and OAuth, with no network access. See `CLAUDE.md` for contribution rules.
