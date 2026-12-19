@@ -24,7 +24,7 @@ https://files.yourdomain.com/archive/k7x2m9abcd34/cv.pdf
 
 `<alias>` is a short name for one Drive folder, defined in the `ROOTS` variable. Aliases map to **folder IDs**, so you can rename or move a root folder in Drive without breaking URLs you already use.
 
-The UI itself is in Indonesian.
+The UI is available in **Indonesian and English**. It follows the browser's `Accept-Language`; the `ID | EN` switch at the top of every page overrides it and is remembered in a cookie. `DEFAULT_LANG` sets the fallback when the browser says nothing useful (default `id`).
 
 ## Security model (please read)
 
@@ -68,11 +68,12 @@ Make sure that account can read every folder you plan to use (share the folder w
 | `CLIENT_SECRET` | **Secret** | OAuth Client secret |
 | `REFRESH_TOKEN` | **Secret** | Refresh token from step 1 |
 | `UI_PASSWORD` | **Secret** | UI login password (long and random) |
-| `SESSION_SECRET` | **Secret** | Long random string used to sign session cookies |
+| `SESSION_SECRET` | **Secret** | A long random string (32+ characters, e.g. `openssl rand -hex 32` or a password manager). The Worker uses it as a private "stamp" to sign the login cookie, so nobody can forge a login. You never type it anywhere. Treat it like a password |
 | `MAX_BYTES` | Variable, optional | Per-file size limit, default `26214400` (25 MB) |
 | `ALLOWED_HOSTS` | Variable, optional | Comma-separated domains allowed to embed files. Empty = hotlink protection off |
 | `CACHE_TTL` | Variable, optional | Seconds. Path→file cache and `Cache-Control`, default `3600` |
 | `SESSION_DAYS` | Variable, optional | Login session length, default `7` |
+| `DEFAULT_LANG` | Variable, optional | Fallback UI language, `id` (default) or `en` |
 
 Aliases may only contain letters, digits, `-` and `_`, and must not start with `_`. Changing `UI_PASSWORD` or `SESSION_SECRET` signs everyone out.
 
@@ -84,7 +85,7 @@ Attach a **Custom Domain** to the Worker, using a dedicated subdomain of a domai
 
 1. Put files in a Drive folder (this works from a phone).
 2. Open `https://files.yourdomain.com/_ui/`, log in, browse to the folder, and click **Copy link**.
-3. For sensitive files: on the UI home page click **Buat** ("Create") under "Nama folder acak" (random folder name), create a folder with that name in Drive, put the file inside, then copy the link from the UI.
+3. For sensitive files: on the UI home page click **Create** under "Random folder name", create a folder with that name in Drive, put the file inside, then copy the link from the UI.
 
 ## Behavior worth knowing
 

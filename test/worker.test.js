@@ -1,6 +1,10 @@
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import worker, { resetCaches } from '../worker.js';
+
+// The Worker keeps module-level caches. Importing it with a unique query string gives each
+// test a fresh module instance (and lets the Worker export only `default`).
+let worker;
+let importCounter = 0;
 
 // ------------------------------------------------------------------ mock Google
 
@@ -117,8 +121,8 @@ async function login(env = baseEnv()) {
   return { res, cookie };
 }
 
-beforeEach(() => {
-  resetCaches();
+beforeEach(async () => {
+  worker = (await import(`../worker.js?fresh=${importCounter++}`)).default;
   world = buildWorld();
   calls = { token: 0, list: 0, media: 0 };
   installMockFetch();
@@ -399,4 +403,128 @@ test('POST to UI pages without a session is 403', async () => {
 test('"_ui" can never be an alias', async () => {
   const res = await get('/arsip/x.txt', baseEnv({ ROOTS: JSON.stringify({ _ui: 'ROOT1' }) }));
   assert.equal(res.status, 500);
+});
+
+// ------------------------------------------------------------------ UI language (id / en)
+
+const html = async (res) => res.text();
+
+test('default UI language is Indonesian, with a language switcher', async () => {
+  const page = await html(await get('/_ui/login'));
+  assert.match(page, /<html lang="id"/);
+  assert.match(page, /<h1>Masuk<\/h1>/);
+  assert.match(page, /<b>ID<\/b>/);
+  assert.match(page, /href="\?lang=en"/);
+});
+
+test('Accept-Language selects English; first supported language wins', async () => {
+  const en = await html(await get('/_ui/login', baseEnv(), { 'Accept-Language': 'en-US,en;q=0.9,id;q=0.8' }));
+  assert.match(en, /<html lang="en"/);
+  assert.match(en, /<h1>Log in<\/h1>/);
+  const fr = await html(await get('/_ui/login', baseEnv(), { 'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8' }));
+  assert.match(fr, /<html lang="en"/);
+  const id = await html(await get('/_ui/login', baseEnv(), { 'Accept-Language': 'id-ID,id;q=0.9,en;q=0.8' }));
+  assert.match(id, /<html lang="id"/);
+  const none = await html(await get('/_ui/login', baseEnv(), { 'Accept-Language': 'fr,de' }));
+  assert.match(none, /<html lang="id"/); // unsupported -> DEFAULT_LANG
+});
+
+test('DEFAULT_LANG=en changes the fallback only', async () => {
+  const en = await html(await get('/_ui/login', baseEnv({ DEFAULT_LANG: 'en' })));
+  assert.match(en, /<html lang="en"/);
+  const id = await html(await get('/_ui/login', baseEnv({ DEFAULT_LANG: 'en' }), { 'Accept-Language': 'id' }));
+  assert.match(id, /<html lang="id"/);
+  const junk = await html(await get('/_ui/login', baseEnv({ DEFAULT_LANG: 'zz' })));
+  assert.match(junk, /<html lang="id"/);
+});
+
+test('lang cookie beats Accept-Language', async () => {
+  const page = await html(await get('/_ui/login', baseEnv(), { Cookie: 'lang=id', 'Accept-Language': 'en' }));
+  assert.match(page, /<html lang="id"/);
+  const page2 = await html(await get('/_ui/login', baseEnv(), { Cookie: 'lang=en', 'Accept-Language': 'id' }));
+  assert.match(page2, /<html lang="en"/);
+});
+
+test('?lang=en stores a cookie and redirects to the same path', async () => {
+  const res = await get('/_ui/browse/arsip/sertifikat?lang=en&x=1');
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/_ui/browse/arsip/sertifikat?x=1');
+  const cookie = res.headers.get('set-cookie');
+  assert.match(cookie, /^lang=en;/);
+  assert.match(cookie, /Path=\/_ui/);
+  assert.match(cookie, /Secure/);
+
+  const login = await get('/_ui/login?lang=en');
+  assert.equal(login.headers.get('location'), '/_ui/login');
+});
+
+test('invalid ?lang values are ignored (no redirect, no cookie)', async () => {
+  for (const v of ['xx', '__proto__', 'constructor', 'toString', '']) {
+    const res = await get(`/_ui/login?lang=${v}`);
+    assert.equal(res.status, 200, v);
+    assert.equal(res.headers.get('set-cookie'), null, v);
+  }
+  const forged = await html(await get('/_ui/login', baseEnv(), { Cookie: 'lang=__proto__' }));
+  assert.match(forged, /<html lang="id"/);
+});
+
+test('language switch works through POST-less GET only and never leaves /_ui', async () => {
+  const res = await worker.fetch(new Request('https://files.example.com/_ui/login?lang=en', { method: 'POST' }), baseEnv());
+  assert.notEqual(res.status, 302);
+  const odd = await get('/_ui//evil.example?lang=en');
+  assert.match(odd.headers.get('location'), /^\/_ui\//);
+});
+
+test('English UI: browse page, badges and copied text', async () => {
+  const { cookie } = await login();
+  const res = await get('/_ui/browse/arsip', baseEnv(), { Cookie: `${cookie}; lang=en` });
+  const page = await res.text();
+  assert.match(page, /<html lang="en" data-copied="Copied"/);
+  assert.match(page, /<th>Name<\/th><th>Size<\/th><th>Modified<\/th>/);
+  assert.match(page, /placeholder="Filter by name…"/);
+  assert.match(page, /<span class="badge">too large<\/span>/);
+  assert.match(page, /<span class="badge">unsupported<\/span>/);
+  assert.match(page, />Copy link<\/button>/);
+  assert.match(page, />Log out<\/button>/);
+  assert.match(page, />Home<\/a>/);
+});
+
+test('Indonesian UI: browse page labels', async () => {
+  const { cookie } = await login();
+  const page = await (await get('/_ui/browse/arsip', baseEnv(), { Cookie: cookie })).text();
+  assert.match(page, /<html lang="id" data-copied="Tersalin"/);
+  assert.match(page, /<th>Nama<\/th><th>Ukuran<\/th><th>Diubah<\/th>/);
+  assert.match(page, />Salin link<\/button>/);
+  assert.match(page, />Keluar<\/button>/);
+  assert.match(page, />Beranda<\/a>/);
+});
+
+test('every UI page renders fully translated in both languages (no missing keys)', async () => {
+  const { cookie } = await login();
+  for (const lang of ['id', 'en']) {
+    const h = { Cookie: `${cookie}; lang=${lang}` };
+    const pages = {
+      login: await get('/_ui/login', baseEnv(), { Cookie: `lang=${lang}` }),
+      loginWrong: await worker.fetch(
+        new Request('https://files.example.com/_ui/login', {
+          method: 'POST',
+          headers: { Cookie: `lang=${lang}` },
+          body: new URLSearchParams({ password: 'nope' }),
+        }),
+        baseEnv(),
+      ),
+      home: await get('/_ui/', baseEnv(), h),
+      homeNoRoots: await get('/_ui/', baseEnv({ ROOTS: '{}' }), h),
+      browse: await get('/_ui/browse/arsip', baseEnv(), h),
+      emptyFolder: await get('/_ui/browse/arsip/kosong', baseEnv(), h),
+      folderMissing: await get('/_ui/browse/arsip/hilang', baseEnv(), h),
+      notFound: await get('/_ui/nope', baseEnv(), h),
+      unconfigured: await get('/_ui/login', baseEnv({ UI_PASSWORD: '' }), { Cookie: `lang=${lang}` }),
+    };
+    for (const [name, res] of Object.entries(pages)) {
+      const page = await res.text();
+      assert.doesNotMatch(page, /undefined/, `${lang}/${name} has an untranslated string`);
+      assert.match(page, new RegExp(`<html lang="${lang}"`), `${lang}/${name}`);
+    }
+  }
 });

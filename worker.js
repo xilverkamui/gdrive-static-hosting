@@ -108,19 +108,16 @@ function loadConfig(env) {
     cacheTtl: num(env.CACHE_TTL, DEFAULTS.CACHE_TTL),
     loginDelayMs: num(env.LOGIN_DELAY_MS, DEFAULTS.LOGIN_DELAY_MS),
     sessionDays: num(env.SESSION_DAYS, DEFAULTS.SESSION_DAYS),
+    defaultLang: env.DEFAULT_LANG === 'en' ? 'en' : 'id',
   };
 }
 
 // ---------------------------------------------------------------- caches
 
 // Cloudflare Cache API in production; in-memory fallback for tests / local runs.
+// (The module exports only `default`; tests get fresh state by importing the file anew.)
 const memCache = new Map();
 let tokenCache = null;
-
-export function resetCaches() {
-  memCache.clear();
-  tokenCache = null;
-}
 
 const cacheUrl = (key) => `https://cache.invalid/${encodeURIComponent(key)}`;
 const hasCacheApi = () => typeof caches !== 'undefined' && caches.default;
@@ -269,14 +266,15 @@ const extOf = (name) => {
   return i > 0 ? name.slice(i + 1).toLowerCase() : '';
 };
 
-// Returns null if the file may be served, otherwise a short reason.
+// Returns null if the file may be served, otherwise a reason code
+// (folder | unsupported | video | too_large). The UI maps codes to text via I18N.
 function blockReason(node, cfg) {
   const mime = node.mimeType || '';
   if (mime === FOLDER_MIME) return 'folder';
-  if (mime.startsWith('application/vnd.google-apps.')) return 'tidak didukung';
+  if (mime.startsWith('application/vnd.google-apps.')) return 'unsupported';
   if (VIDEO_EXT.has(extOf(node.name)) || mime.startsWith('video/')) return 'video';
-  if (node.size === undefined) return 'tidak didukung';
-  if (Number(node.size) > cfg.maxBytes) return 'terlalu besar';
+  if (node.size === undefined) return 'unsupported';
+  if (Number(node.size) > cfg.maxBytes) return 'too_large';
   return null;
 }
 
@@ -423,6 +421,86 @@ const sessionCookie = (value, maxAge) =>
 
 // ---------------------------------------------------------------- UI rendering
 
+// Every UI string lives here, in both languages. Add a key to BOTH when adding text.
+const I18N = {
+  id: {
+    home: 'Beranda',
+    login: 'Masuk',
+    password: 'Password',
+    wrong_password: 'Password salah.',
+    logout: 'Keluar',
+    copied: 'Tersalin',
+    not_configured: 'UI belum dikonfigurasi',
+    not_configured_hint: 'Set UI_PASSWORD dan SESSION_SECRET di Worker.',
+    no_roots: 'Belum ada root. Isi variabel ROOTS di Worker.',
+    random_title: 'Nama folder acak',
+    random_hint: 'Pakai sebagai nama folder di Drive untuk file yang URL-nya tidak boleh mudah ditebak.',
+    random_placeholder: 'klik Buat',
+    create: 'Buat',
+    copy: 'Salin',
+    copy_link: 'Salin link',
+    filter: 'Filter nama…',
+    col_name: 'Nama',
+    col_size: 'Ukuran',
+    col_modified: 'Diubah',
+    empty_folder: 'Folder kosong.',
+    reason_video: 'video',
+    reason_too_large: 'terlalu besar',
+    reason_unsupported: 'tidak didukung',
+    folder_not_found: 'Folder tidak ditemukan',
+    not_found: 'Tidak ditemukan',
+    back: 'Kembali',
+  },
+  en: {
+    home: 'Home',
+    login: 'Log in',
+    password: 'Password',
+    wrong_password: 'Wrong password.',
+    logout: 'Log out',
+    copied: 'Copied',
+    not_configured: 'UI is not configured',
+    not_configured_hint: 'Set UI_PASSWORD and SESSION_SECRET on the Worker.',
+    no_roots: 'No roots yet. Set the ROOTS variable on the Worker.',
+    random_title: 'Random folder name',
+    random_hint: 'Use it as a folder name in Drive for files whose URL must not be easy to guess.',
+    random_placeholder: 'click Create',
+    create: 'Create',
+    copy: 'Copy',
+    copy_link: 'Copy link',
+    filter: 'Filter by name…',
+    col_name: 'Name',
+    col_size: 'Size',
+    col_modified: 'Modified',
+    empty_folder: 'Folder is empty.',
+    reason_video: 'video',
+    reason_too_large: 'too large',
+    reason_unsupported: 'unsupported',
+    folder_not_found: 'Folder not found',
+    not_found: 'Not found',
+    back: 'Back',
+  },
+};
+
+// Language order of precedence: lang cookie > Accept-Language > DEFAULT_LANG (id).
+function pickLang(request, cfg) {
+  const m = (request.headers.get('Cookie') || '').match(/(?:^|;\s*)lang=([a-z]{2})(?:;|$)/);
+  if (m && Object.hasOwn(I18N, m[1])) return m[1];
+  for (const part of (request.headers.get('Accept-Language') || '').split(',')) {
+    const tag = part.trim().split(';')[0].toLowerCase().split('-')[0];
+    if (Object.hasOwn(I18N, tag)) return tag;
+  }
+  return cfg.defaultLang;
+}
+
+const langCookie = (lang) => `lang=${lang}; Path=/_ui; Secure; SameSite=Lax; Max-Age=31536000`;
+
+function langSwitcher(lang) {
+  const items = Object.keys(I18N).map((l) =>
+    l === lang ? `<b>${l.toUpperCase()}</b>` : `<a href="?lang=${l}">${l.toUpperCase()}</a>`,
+  );
+  return `<div class="lang">${items.join(' · ')}</div>`;
+}
+
 const esc = (s) =>
   String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -450,6 +528,7 @@ th{color:var(--mut);font-weight:500;font-size:13px}.num{white-space:nowrap;color
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
 .gen{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.gen input{flex:1;min-width:180px;font-family:ui-monospace,monospace}
 form.inline{display:inline}.login{max-width:360px;margin:12vh auto}.err{color:#d33}
+.lang{text-align:right;font-size:13px;color:var(--mut);margin-bottom:8px}.lang b{color:var(--fg)}
 `;
 
 const SCRIPT = `
@@ -459,7 +538,7 @@ document.addEventListener('click',async e=>{
   try{await navigator.clipboard.writeText(text)}catch{
     const t=document.createElement('textarea');t.value=text;document.body.appendChild(t);t.select();
     try{document.execCommand('copy')}catch{}t.remove()}
-  const old=b.textContent;b.textContent='Tersalin';setTimeout(()=>{b.textContent=old},1200)});
+  const old=b.textContent;b.textContent=document.documentElement.dataset.copied||'OK';setTimeout(()=>{b.textContent=old},1200)});
 const f=document.getElementById('filter');
 if(f)f.addEventListener('input',()=>{const q=f.value.toLowerCase();
   document.querySelectorAll('tbody tr').forEach(r=>{r.hidden=!r.dataset.name.includes(q)})});
@@ -470,10 +549,10 @@ if(g)g.addEventListener('click',()=>{
   document.getElementById('genout').value=s;document.getElementById('gencopy').setAttribute('data-copy',s)});
 `;
 
-function renderPage(status, title, body, nonce, extraHeaders = {}) {
-  const html = `<!doctype html><html lang="id"><head><meta charset="utf-8">
+function renderPage(status, title, body, nonce, lang, extraHeaders = {}) {
+  const html = `<!doctype html><html lang="${lang}" data-copied="${esc(I18N[lang].copied)}"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
-<title>${esc(title)}</title><style nonce="${nonce}">${CSS}</style></head><body><main>${body}</main>
+<title>${esc(title)}</title><style nonce="${nonce}">${CSS}</style></head><body><main>${langSwitcher(lang)}${body}</main>
 <script nonce="${nonce}">${SCRIPT}</script></body></html>`;
   return new Response(html, {
     status,
@@ -503,40 +582,47 @@ const fmtDate = (iso) => (iso ? iso.slice(0, 10) : '');
 
 const encPath = (parts) => parts.map(encodeURIComponent).join('/');
 
-function loginPage(nonce, error) {
+function loginPage(nonce, lang, error) {
+  const T = I18N[lang];
   return renderPage(
     error ? 401 : 200,
-    'Masuk',
-    `<div class="login"><h1>Masuk</h1>
+    T.login,
+    `<div class="login"><h1>${esc(T.login)}</h1>
 <form method="post" action="/_ui/login">
-<p><input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required style="width:100%"></p>
-${error ? '<p class="err">Password salah.</p>' : ''}
-<p><button type="submit">Masuk</button></p></form></div>`,
+<p><input type="password" name="password" placeholder="${esc(T.password)}" autocomplete="current-password" autofocus required style="width:100%"></p>
+${error ? `<p class="err">${esc(T.wrong_password)}</p>` : ''}
+<p><button type="submit">${esc(T.login)}</button></p></form></div>`,
     nonce,
+    lang,
   );
 }
 
-function homePage(cfg, nonce) {
+const logoutForm = (T) =>
+  `<form class="inline" method="post" action="/_ui/logout"><button type="submit">${esc(T.logout)}</button></form>`;
+
+function homePage(cfg, nonce, lang) {
+  const T = I18N[lang];
   const aliases = Object.keys(cfg.roots);
   const cards = aliases.length
     ? aliases.map((a) => `<a class="card" href="/_ui/browse/${encodeURIComponent(a)}">📁 ${esc(a)}</a>`).join('')
-    : '<p>Belum ada root. Isi variabel <code>ROOTS</code> di Worker.</p>';
+    : `<p>${esc(T.no_roots)}</p>`;
   return renderPage(
     200,
     'Files',
-    `<div class="bar"><h1>Files</h1>
-<form class="inline" method="post" action="/_ui/logout"><button type="submit">Keluar</button></form></div>
+    `<div class="bar"><h1>Files</h1>${logoutForm(T)}</div>
 <div class="cards">${cards}</div>
-<h1>Nama folder acak</h1>
-<p class="crumbs">Pakai sebagai nama folder di Drive untuk file yang URL-nya tidak boleh mudah ditebak.</p>
-<div class="gen"><input id="genout" readonly placeholder="klik Buat"><button id="gen" type="button">Buat</button>
-<button id="gencopy" type="button" data-copy="">Salin</button></div>`,
+<h1>${esc(T.random_title)}</h1>
+<p class="crumbs">${esc(T.random_hint)}</p>
+<div class="gen"><input id="genout" readonly placeholder="${esc(T.random_placeholder)}"><button id="gen" type="button">${esc(T.create)}</button>
+<button id="gencopy" type="button" data-copy="">${esc(T.copy)}</button></div>`,
     nonce,
+    lang,
   );
 }
 
-function browsePage(url, cfg, alias, rest, items, nonce) {
-  const crumbs = [`<a href="/_ui/">Home</a>`];
+function browsePage(url, cfg, alias, rest, items, nonce, lang) {
+  const T = I18N[lang];
+  const crumbs = [`<a href="/_ui/">${esc(T.home)}</a>`];
   [alias, ...rest].forEach((part, i) => {
     const href = `/_ui/browse/${encPath([alias, ...rest].slice(0, i + 1))}`;
     crumbs.push(`<a href="${esc(href)}">${esc(part)}</a>`);
@@ -560,8 +646,8 @@ function browsePage(url, cfg, alias, rest, items, nonce) {
         ? `${esc(it.name)}`
         : `<a href="${esc(publicUrl)}" target="_blank" rel="noopener">${esc(it.name)}</a>`;
       const action = reason
-        ? `<span class="badge">${esc(reason)}</span>`
-        : `<button type="button" data-copy="${esc(publicUrl)}">Copy link</button>`;
+        ? `<span class="badge">${esc(T[`reason_${reason}`])}</span>`
+        : `<button type="button" data-copy="${esc(publicUrl)}">${esc(T.copy_link)}</button>`;
       return `<tr data-name="${esc(it.name.toLowerCase())}"><td class="name">${thumb}${link}</td>
 <td class="num">${esc(fmtSize(it.size))}</td><td class="num">${esc(fmtDate(it.modifiedTime))}</td><td>${action}</td></tr>`;
     })
@@ -570,12 +656,12 @@ function browsePage(url, cfg, alias, rest, items, nonce) {
   return renderPage(
     200,
     `${alias}${rest.length ? '/' + rest.join('/') : ''}`,
-    `<div class="bar"><div class="crumbs">${crumbs.join(' / ')}</div>
-<form class="inline" method="post" action="/_ui/logout"><button type="submit">Keluar</button></form></div>
-<input id="filter" placeholder="Filter nama…" style="width:100%">
-<table><thead><tr><th>Nama</th><th>Ukuran</th><th>Diubah</th><th></th></tr></thead>
-<tbody>${rows || '<tr><td colspan="4">Folder kosong.</td></tr>'}</tbody></table>`,
+    `<div class="bar"><div class="crumbs">${crumbs.join(' / ')}</div>${logoutForm(T)}</div>
+<input id="filter" placeholder="${esc(T.filter)}" style="width:100%">
+<table><thead><tr><th>${esc(T.col_name)}</th><th>${esc(T.col_size)}</th><th>${esc(T.col_modified)}</th><th></th></tr></thead>
+<tbody>${rows || `<tr><td colspan="4">${esc(T.empty_folder)}</td></tr>`}</tbody></table>`,
     nonce,
+    lang,
   );
 }
 
@@ -585,8 +671,26 @@ const redirect = (location, headers = {}) => new Response(null, { status: 302, h
 
 async function handleUI(request, env, cfg, url) {
   const nonce = makeNonce();
+  const lang = pickLang(request, cfg);
+  const T = I18N[lang];
+
+  // Language switch: /_ui/...?lang=en stores a cookie and redirects to the same path.
+  const wanted = url.searchParams.get('lang');
+  if (wanted && Object.hasOwn(I18N, wanted) && (request.method === 'GET' || request.method === 'HEAD')) {
+    const remaining = new URLSearchParams(url.searchParams);
+    remaining.delete('lang');
+    const qs = remaining.toString();
+    return redirect(url.pathname + (qs ? `?${qs}` : ''), { 'Set-Cookie': langCookie(wanted) });
+  }
+
   if (!env.UI_PASSWORD || !env.SESSION_SECRET) {
-    return renderPage(503, 'Belum dikonfigurasi', '<h1>UI belum dikonfigurasi</h1><p>Set UI_PASSWORD dan SESSION_SECRET di Worker.</p>', nonce);
+    return renderPage(
+      503,
+      T.not_configured,
+      `<h1>${esc(T.not_configured)}</h1><p>${esc(T.not_configured_hint)}</p>`,
+      nonce,
+      lang,
+    );
   }
   const path = url.pathname.replace(/\/+$/, '') || '/';
 
@@ -603,9 +707,9 @@ async function handleUI(request, env, cfg, url) {
         return redirect('/_ui/', { 'Set-Cookie': sessionCookie(token, Math.floor(cfg.sessionDays * 86400)) });
       }
       if (cfg.loginDelayMs > 0) await new Promise((r) => setTimeout(r, cfg.loginDelayMs));
-      return loginPage(nonce, true);
+      return loginPage(nonce, lang, true);
     }
-    return loginPage(nonce, false);
+    return loginPage(nonce, lang, false);
   }
 
   if (!(await hasValidSession(request, env))) {
@@ -623,7 +727,10 @@ async function handleUI(request, env, cfg, url) {
     return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
   }
 
-  if (path === '/_ui') return homePage(cfg, nonce);
+  if (path === '/_ui') return homePage(cfg, nonce, lang);
+
+  const notFoundPage = (title) =>
+    renderPage(404, title, `<h1>${esc(title)}</h1><p><a href="/_ui/">${esc(T.back)}</a></p>`, nonce, lang);
 
   if (path.startsWith('/_ui/browse/')) {
     const segs = parsePath(path.slice('/_ui/browse'.length));
@@ -632,13 +739,13 @@ async function handleUI(request, env, cfg, url) {
       const folder = await resolvePath(env, cfg, alias, rest, { fresh: true });
       if (folder && folder.mimeType === FOLDER_MIME) {
         const items = await listChildren(env, folder.id);
-        return browsePage(url, cfg, alias, rest, items, nonce);
+        return browsePage(url, cfg, alias, rest, items, nonce, lang);
       }
     }
-    return renderPage(404, 'Tidak ditemukan', '<h1>Folder tidak ditemukan</h1><p><a href="/_ui/">Kembali</a></p>', nonce);
+    return notFoundPage(T.folder_not_found);
   }
 
-  return renderPage(404, 'Tidak ditemukan', '<h1>Tidak ditemukan</h1><p><a href="/_ui/">Kembali</a></p>', nonce);
+  return notFoundPage(T.not_found);
 }
 
 // ---------------------------------------------------------------- entry point
