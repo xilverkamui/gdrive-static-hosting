@@ -1,0 +1,667 @@
+// gdrive-static-hosting — Cloudflare Worker
+//
+// Serves small files from private Google Drive folders at clean URLs:
+//   https://files.example.com/<alias>/<path/to/file.pdf>
+//
+// - Public zone : exact file path -> file. Folder URLs, missing paths, videos and
+//                 oversized files all return the same 404 (no directory listing).
+// - UI zone     : /_ui/ (password login) to browse folders and copy public URLs.
+// - Several Drive folders can be exposed through one Worker (ROOTS variable).
+//
+// Single file, no dependencies, so it can be pasted into the Cloudflare dashboard.
+
+const DRIVE = 'https://www.googleapis.com/drive/v3/files';
+const FOLDER_MIME = 'application/vnd.google-apps.folder';
+
+const DEFAULTS = {
+  MAX_BYTES: 25 * 1024 * 1024, // per-file size limit
+  CACHE_TTL: 3600, // seconds: path -> file id cache and browser Cache-Control
+  LOGIN_DELAY_MS: 1000, // delay after a wrong password
+  SESSION_DAYS: 7,
+};
+
+const VIDEO_EXT = new Set([
+  'mp4', 'm4v', 'mkv', 'mov', 'avi', 'wmv', 'flv', 'webm', 'mpg', 'mpeg',
+  'ts', 'm2ts', 'mts', '3gp', 'ogv', 'vob',
+]);
+
+const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'avif']);
+
+const MIME_BY_EXT = {
+  pdf: 'application/pdf',
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  gif: 'image/gif',
+  webp: 'image/webp',
+  avif: 'image/avif',
+  svg: 'image/svg+xml',
+  ico: 'image/x-icon',
+  html: 'text/html',
+  htm: 'text/html',
+  css: 'text/css',
+  js: 'text/javascript',
+  mjs: 'text/javascript',
+  json: 'application/json',
+  txt: 'text/plain',
+  md: 'text/plain',
+  csv: 'text/csv',
+  xml: 'application/xml',
+  zip: 'application/zip',
+  mp3: 'audio/mpeg',
+  wav: 'audio/wav',
+  woff: 'font/woff',
+  woff2: 'font/woff2',
+  ttf: 'font/ttf',
+  otf: 'font/otf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+// Sec-Fetch-Dest values that mean "embedded in another page" (not a direct visit).
+const EMBED_DESTS = new Set([
+  'image', 'script', 'style', 'font', 'audio', 'video', 'track', 'object',
+  'embed', 'iframe', 'frame', 'manifest',
+]);
+
+class ConfigError extends Error {}
+
+// ---------------------------------------------------------------- config
+
+function loadConfig(env) {
+  const num = (v, d) => {
+    if (v === undefined || v === null || v === '') return d;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? n : d;
+  };
+
+  let parsed;
+  try {
+    parsed = JSON.parse(env.ROOTS || '{}');
+  } catch {
+    throw new ConfigError('ROOTS is not valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ConfigError('ROOTS must be a JSON object');
+  }
+  const roots = {};
+  for (const [alias, id] of Object.entries(parsed)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(alias)) {
+      throw new ConfigError(`Invalid ROOTS alias: ${alias}`);
+    }
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id)) {
+      throw new ConfigError(`Invalid folder id for alias: ${alias}`);
+    }
+    roots[alias] = id;
+  }
+
+  const allowedHosts = String(env.ALLOWED_HOSTS || '')
+    .split(',')
+    .map((h) => h.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/^\.+/, '').replace(/\/.*$/, ''))
+    .filter(Boolean);
+
+  return {
+    roots,
+    allowedHosts,
+    maxBytes: num(env.MAX_BYTES, DEFAULTS.MAX_BYTES),
+    cacheTtl: num(env.CACHE_TTL, DEFAULTS.CACHE_TTL),
+    loginDelayMs: num(env.LOGIN_DELAY_MS, DEFAULTS.LOGIN_DELAY_MS),
+    sessionDays: num(env.SESSION_DAYS, DEFAULTS.SESSION_DAYS),
+  };
+}
+
+// ---------------------------------------------------------------- caches
+
+// Cloudflare Cache API in production; in-memory fallback for tests / local runs.
+const memCache = new Map();
+let tokenCache = null;
+
+export function resetCaches() {
+  memCache.clear();
+  tokenCache = null;
+}
+
+const cacheUrl = (key) => `https://cache.invalid/${encodeURIComponent(key)}`;
+const hasCacheApi = () => typeof caches !== 'undefined' && caches.default;
+
+async function cacheGet(key) {
+  if (hasCacheApi()) {
+    const res = await caches.default.match(new Request(cacheUrl(key)));
+    return res ? res.json() : null;
+  }
+  const hit = memCache.get(key);
+  if (hit && hit.exp > Date.now()) return hit.val;
+  memCache.delete(key);
+  return null;
+}
+
+async function cachePut(key, val, ttl) {
+  if (ttl <= 0) return;
+  if (hasCacheApi()) {
+    await caches.default.put(
+      new Request(cacheUrl(key)),
+      new Response(JSON.stringify(val), { headers: { 'Cache-Control': `max-age=${ttl}` } }),
+    );
+    return;
+  }
+  memCache.set(key, { val, exp: Date.now() + ttl * 1000 });
+}
+
+// ---------------------------------------------------------------- Drive API
+
+class DriveError extends Error {}
+
+async function accessToken(env, force = false) {
+  if (!force && tokenCache && tokenCache.exp > Date.now() + 60_000) return tokenCache.token;
+  const res = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      client_id: env.CLIENT_ID || '',
+      client_secret: env.CLIENT_SECRET || '',
+      refresh_token: env.REFRESH_TOKEN || '',
+      grant_type: 'refresh_token',
+    }),
+  });
+  if (!res.ok) throw new DriveError(`token refresh failed (${res.status})`);
+  const json = await res.json();
+  tokenCache = { token: json.access_token, exp: Date.now() + (json.expires_in || 3600) * 1000 };
+  return tokenCache.token;
+}
+
+async function driveFetch(env, url, init = {}) {
+  let res;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const token = await accessToken(env, attempt > 0);
+    res = await fetch(url, {
+      ...init,
+      headers: { ...(init.headers || {}), Authorization: `Bearer ${token}` },
+    });
+    if (res.status !== 401) break;
+  }
+  return res;
+}
+
+const escQuery = (s) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+const FILE_FIELDS = 'id,name,mimeType,size,modifiedTime';
+
+async function findChild(env, parentId, name) {
+  const params = new URLSearchParams({
+    q: `'${parentId}' in parents and name = '${escQuery(name)}' and trashed = false`,
+    fields: `files(${FILE_FIELDS})`,
+    pageSize: '10',
+    orderBy: 'modifiedTime desc',
+    supportsAllDrives: 'true',
+    includeItemsFromAllDrives: 'true',
+  });
+  const res = await driveFetch(env, `${DRIVE}?${params}`);
+  if (!res.ok) throw new DriveError(`list failed (${res.status})`);
+  const { files = [] } = await res.json();
+  return files[0] || null; // duplicate names: newest wins
+}
+
+async function listChildren(env, folderId) {
+  const items = [];
+  let pageToken = '';
+  for (let page = 0; page < 5; page++) {
+    const params = new URLSearchParams({
+      q: `'${folderId}' in parents and trashed = false`,
+      fields: `nextPageToken,files(${FILE_FIELDS})`,
+      pageSize: '1000',
+      supportsAllDrives: 'true',
+      includeItemsFromAllDrives: 'true',
+    });
+    if (pageToken) params.set('pageToken', pageToken);
+    const res = await driveFetch(env, `${DRIVE}?${params}`);
+    if (!res.ok) throw new DriveError(`list failed (${res.status})`);
+    const json = await res.json();
+    items.push(...(json.files || []));
+    pageToken = json.nextPageToken || '';
+    if (!pageToken) break;
+  }
+  items.sort((a, b) => {
+    const fa = a.mimeType === FOLDER_MIME ? 0 : 1;
+    const fb = b.mimeType === FOLDER_MIME ? 0 : 1;
+    return fa - fb || a.name.localeCompare(b.name);
+  });
+  return items;
+}
+
+// Walk `segs` below the root folder of `alias`. Returns a Drive file object, or null.
+async function resolvePath(env, cfg, alias, segs, { fresh = false } = {}) {
+  const key = `r:${alias}/${segs.join('/')}`;
+  if (!fresh) {
+    const hit = await cacheGet(key);
+    if (hit) return hit;
+  }
+  let node = { id: cfg.roots[alias], name: alias, mimeType: FOLDER_MIME };
+  for (const seg of segs) {
+    if (node.mimeType !== FOLDER_MIME) return null;
+    node = await findChild(env, node.id, seg);
+    if (!node) return null;
+  }
+  if (!fresh) await cachePut(key, node, cfg.cacheTtl);
+  return node;
+}
+
+// ---------------------------------------------------------------- helpers
+
+function parsePath(pathname) {
+  const raw = pathname.split('/').filter((s) => s !== '');
+  if (raw.length > 12) return null;
+  const segs = [];
+  for (const r of raw) {
+    let s;
+    try {
+      s = decodeURIComponent(r);
+    } catch {
+      return null;
+    }
+    if (!s || s === '.' || s === '..' || s.length > 255 || /[/\\\u0000-\u001f]/.test(s)) return null;
+    segs.push(s);
+  }
+  return segs;
+}
+
+const extOf = (name) => {
+  const i = name.lastIndexOf('.');
+  return i > 0 ? name.slice(i + 1).toLowerCase() : '';
+};
+
+// Returns null if the file may be served, otherwise a short reason.
+function blockReason(node, cfg) {
+  const mime = node.mimeType || '';
+  if (mime === FOLDER_MIME) return 'folder';
+  if (mime.startsWith('application/vnd.google-apps.')) return 'tidak didukung';
+  if (VIDEO_EXT.has(extOf(node.name)) || mime.startsWith('video/')) return 'video';
+  if (node.size === undefined) return 'tidak didukung';
+  if (Number(node.size) > cfg.maxBytes) return 'terlalu besar';
+  return null;
+}
+
+function contentType(node) {
+  let type = MIME_BY_EXT[extOf(node.name)];
+  if (!type) {
+    const m = node.mimeType || '';
+    type = m && !m.startsWith('application/vnd.google-apps.') ? m : 'application/octet-stream';
+  }
+  if (type.startsWith('text/') || type === 'application/json' || type === 'application/xml' || type === 'image/svg+xml') {
+    type += '; charset=utf-8';
+  }
+  return type;
+}
+
+function contentDisposition(name) {
+  const ascii = name.replace(/[^\x20-\x7e]|["\\]/g, '_');
+  const utf8 = encodeURIComponent(name).replace(/['()*]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+  return `inline; filename="${ascii}"; filename*=UTF-8''${utf8}`;
+}
+
+const notFound = () =>
+  new Response('Not found', {
+    status: 404,
+    headers: {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Robots-Tag': 'noindex, nofollow',
+    },
+  });
+
+function hotlinkBlocked(request, url, cfg) {
+  if (!cfg.allowedHosts.length) return false;
+  const dest = request.headers.get('Sec-Fetch-Dest');
+  if (!dest || !EMBED_DESTS.has(dest)) return false; // direct visit or non-browser client
+  const ref = request.headers.get('Referer');
+  if (!ref) return false;
+  let host;
+  try {
+    host = new URL(ref).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === url.hostname.toLowerCase()) return false;
+  return !cfg.allowedHosts.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+// ---------------------------------------------------------------- public zone
+
+async function servePublic(request, env, cfg, url) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+  const segs = parsePath(url.pathname);
+  if (!segs || segs.length < 2) return notFound();
+  const [alias, ...rest] = segs;
+  if (!Object.hasOwn(cfg.roots, alias)) return notFound();
+
+  if (hotlinkBlocked(request, url, cfg)) {
+    return new Response('Forbidden', { status: 403, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  }
+
+  const node = await resolvePath(env, cfg, alias, rest);
+  if (!node || blockReason(node, cfg)) return notFound();
+
+  const headers = new Headers({
+    'Content-Type': contentType(node),
+    'Content-Disposition': contentDisposition(node.name),
+    'Cache-Control': `public, max-age=${cfg.cacheTtl}`,
+    'X-Content-Type-Options': 'nosniff',
+    'X-Robots-Tag': 'noindex, nofollow',
+    'Accept-Ranges': 'bytes',
+  });
+
+  if (request.method === 'HEAD') {
+    headers.set('Content-Length', String(node.size));
+    return new Response(null, { status: 200, headers });
+  }
+
+  const range = request.headers.get('Range');
+  const res = await driveFetch(env, `${DRIVE}/${encodeURIComponent(node.id)}?alt=media&supportsAllDrives=true`, {
+    headers: range ? { Range: range } : {},
+  });
+  if (res.status === 416) {
+    return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${node.size}` } });
+  }
+  if (res.status !== 200 && res.status !== 206) {
+    if (res.status === 404) return notFound();
+    throw new DriveError(`media failed (${res.status})`);
+  }
+  if (res.status === 206) {
+    const cr = res.headers.get('Content-Range');
+    if (cr) headers.set('Content-Range', cr);
+  } else {
+    headers.set('Content-Length', String(node.size));
+  }
+  return new Response(res.body, { status: res.status, headers });
+}
+
+// ---------------------------------------------------------------- sessions
+
+const enc = new TextEncoder();
+
+async function hmacHex(secret, message) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, enc.encode(message)));
+  return Array.from(sig, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function safeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+// Session token = "<expiry>.<hmac>". The password is part of the signed message,
+// so changing UI_PASSWORD (or SESSION_SECRET) logs everyone out.
+const sessionSig = (env, exp) => hmacHex(env.SESSION_SECRET, `session:${exp}:${env.UI_PASSWORD}`);
+
+async function makeSession(env, days) {
+  const exp = Math.floor(Date.now() / 1000) + Math.floor(days * 86400);
+  return `${exp}.${await sessionSig(env, exp)}`;
+}
+
+async function hasValidSession(request, env) {
+  const cookie = request.headers.get('Cookie') || '';
+  const m = cookie.match(/(?:^|;\s*)sid=([^;]+)/);
+  if (!m) return false;
+  const [expStr, sig] = m[1].split('.');
+  const exp = Number(expStr);
+  if (!Number.isFinite(exp) || !sig || exp < Date.now() / 1000) return false;
+  return safeEqual(sig, await sessionSig(env, exp));
+}
+
+async function passwordOk(env, given) {
+  const a = await hmacHex(env.SESSION_SECRET, `pw:${given}`);
+  const b = await hmacHex(env.SESSION_SECRET, `pw:${env.UI_PASSWORD}`);
+  return safeEqual(a, b);
+}
+
+const sessionCookie = (value, maxAge) =>
+  `sid=${value}; Path=/_ui; HttpOnly; Secure; SameSite=Strict; Max-Age=${maxAge}`;
+
+// ---------------------------------------------------------------- UI rendering
+
+const esc = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function makeNonce() {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return btoa(String.fromCharCode(...b)).replace(/[^A-Za-z0-9]/g, '');
+}
+
+const CSS = `
+:root{color-scheme:light dark;--bg:#fff;--fg:#1d2430;--mut:#6b7686;--line:#e3e7ee;--acc:#2f6fed;--card:#f6f8fb}
+@media(prefers-color-scheme:dark){:root{--bg:#12161c;--fg:#e6eaf0;--mut:#8f9aab;--line:#262d38;--acc:#6aa0ff;--card:#1a2029}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+main{max-width:860px;margin:0 auto;padding:20px 16px 60px}
+h1{font-size:20px;margin:0 0 12px}a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+.bar{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:14px}
+.crumbs{color:var(--mut);word-break:break-all}
+input,button{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 10px}
+button{cursor:pointer}button:hover{border-color:var(--acc)}
+table{width:100%;border-collapse:collapse;margin-top:10px}td,th{padding:8px 6px;border-bottom:1px solid var(--line);text-align:left;vertical-align:middle}
+th{color:var(--mut);font-weight:500;font-size:13px}.num{white-space:nowrap;color:var(--mut);font-size:13px}
+.name{word-break:break-all}.th{width:36px;height:36px;object-fit:cover;border-radius:6px;vertical-align:middle;margin-right:8px}
+.badge{font-size:12px;color:var(--mut);border:1px solid var(--line);border-radius:6px;padding:1px 6px}
+.cards{display:grid;gap:10px;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));margin:12px 0 24px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px}
+.gen{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}.gen input{flex:1;min-width:180px;font-family:ui-monospace,monospace}
+form.inline{display:inline}.login{max-width:360px;margin:12vh auto}.err{color:#d33}
+`;
+
+const SCRIPT = `
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-copy]');if(!b)return;
+  const text=b.getAttribute('data-copy');if(!text)return;
+  try{await navigator.clipboard.writeText(text)}catch{
+    const t=document.createElement('textarea');t.value=text;document.body.appendChild(t);t.select();
+    try{document.execCommand('copy')}catch{}t.remove()}
+  const old=b.textContent;b.textContent='Tersalin';setTimeout(()=>{b.textContent=old},1200)});
+const f=document.getElementById('filter');
+if(f)f.addEventListener('input',()=>{const q=f.value.toLowerCase();
+  document.querySelectorAll('tbody tr').forEach(r=>{r.hidden=!r.dataset.name.includes(q)})});
+const g=document.getElementById('gen');
+if(g)g.addEventListener('click',()=>{
+  const A='abcdefghijkmnpqrstuvwxyz23456789',b=new Uint8Array(12);crypto.getRandomValues(b);
+  const s=Array.from(b,x=>A[x&31]).join('');
+  document.getElementById('genout').value=s;document.getElementById('gencopy').setAttribute('data-copy',s)});
+`;
+
+function renderPage(status, title, body, nonce, extraHeaders = {}) {
+  const html = `<!doctype html><html lang="id"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
+<title>${esc(title)}</title><style nonce="${nonce}">${CSS}</style></head><body><main>${body}</main>
+<script nonce="${nonce}">${SCRIPT}</script></body></html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Robots-Tag': 'noindex, nofollow',
+      'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'same-origin',
+      'Content-Security-Policy':
+        `default-src 'none'; img-src 'self'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; ` +
+        `form-action 'self'; frame-ancestors 'none'; base-uri 'none'`,
+      ...extraHeaders,
+    },
+  });
+}
+
+const fmtSize = (n) => {
+  if (n === undefined) return '';
+  n = Number(n);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+};
+
+const fmtDate = (iso) => (iso ? iso.slice(0, 10) : '');
+
+const encPath = (parts) => parts.map(encodeURIComponent).join('/');
+
+function loginPage(nonce, error) {
+  return renderPage(
+    error ? 401 : 200,
+    'Masuk',
+    `<div class="login"><h1>Masuk</h1>
+<form method="post" action="/_ui/login">
+<p><input type="password" name="password" placeholder="Password" autocomplete="current-password" autofocus required style="width:100%"></p>
+${error ? '<p class="err">Password salah.</p>' : ''}
+<p><button type="submit">Masuk</button></p></form></div>`,
+    nonce,
+  );
+}
+
+function homePage(cfg, nonce) {
+  const aliases = Object.keys(cfg.roots);
+  const cards = aliases.length
+    ? aliases.map((a) => `<a class="card" href="/_ui/browse/${encodeURIComponent(a)}">📁 ${esc(a)}</a>`).join('')
+    : '<p>Belum ada root. Isi variabel <code>ROOTS</code> di Worker.</p>';
+  return renderPage(
+    200,
+    'Files',
+    `<div class="bar"><h1>Files</h1>
+<form class="inline" method="post" action="/_ui/logout"><button type="submit">Keluar</button></form></div>
+<div class="cards">${cards}</div>
+<h1>Nama folder acak</h1>
+<p class="crumbs">Pakai sebagai nama folder di Drive untuk file yang URL-nya tidak boleh mudah ditebak.</p>
+<div class="gen"><input id="genout" readonly placeholder="klik Buat"><button id="gen" type="button">Buat</button>
+<button id="gencopy" type="button" data-copy="">Salin</button></div>`,
+    nonce,
+  );
+}
+
+function browsePage(url, cfg, alias, rest, items, nonce) {
+  const crumbs = [`<a href="/_ui/">Home</a>`];
+  [alias, ...rest].forEach((part, i) => {
+    const href = `/_ui/browse/${encPath([alias, ...rest].slice(0, i + 1))}`;
+    crumbs.push(`<a href="${esc(href)}">${esc(part)}</a>`);
+  });
+
+  const rows = items
+    .map((it) => {
+      const isFolder = it.mimeType === FOLDER_MIME;
+      if (isFolder) {
+        const href = `/_ui/browse/${encPath([alias, ...rest, it.name])}`;
+        return `<tr data-name="${esc(it.name.toLowerCase())}"><td class="name">📁 <a href="${esc(href)}">${esc(it.name)}</a></td>
+<td class="num"></td><td class="num">${esc(fmtDate(it.modifiedTime))}</td><td></td></tr>`;
+      }
+      const reason = blockReason(it, cfg);
+      const publicUrl = `${url.origin}/${encPath([alias, ...rest, it.name])}`;
+      const thumb =
+        !reason && IMAGE_EXT.has(extOf(it.name))
+          ? `<img class="th" loading="lazy" alt="" src="${esc(publicUrl)}">`
+          : '📄 ';
+      const link = reason
+        ? `${esc(it.name)}`
+        : `<a href="${esc(publicUrl)}" target="_blank" rel="noopener">${esc(it.name)}</a>`;
+      const action = reason
+        ? `<span class="badge">${esc(reason)}</span>`
+        : `<button type="button" data-copy="${esc(publicUrl)}">Copy link</button>`;
+      return `<tr data-name="${esc(it.name.toLowerCase())}"><td class="name">${thumb}${link}</td>
+<td class="num">${esc(fmtSize(it.size))}</td><td class="num">${esc(fmtDate(it.modifiedTime))}</td><td>${action}</td></tr>`;
+    })
+    .join('');
+
+  return renderPage(
+    200,
+    `${alias}${rest.length ? '/' + rest.join('/') : ''}`,
+    `<div class="bar"><div class="crumbs">${crumbs.join(' / ')}</div>
+<form class="inline" method="post" action="/_ui/logout"><button type="submit">Keluar</button></form></div>
+<input id="filter" placeholder="Filter nama…" style="width:100%">
+<table><thead><tr><th>Nama</th><th>Ukuran</th><th>Diubah</th><th></th></tr></thead>
+<tbody>${rows || '<tr><td colspan="4">Folder kosong.</td></tr>'}</tbody></table>`,
+    nonce,
+  );
+}
+
+// ---------------------------------------------------------------- UI zone
+
+const redirect = (location, headers = {}) => new Response(null, { status: 302, headers: { Location: location, ...headers } });
+
+async function handleUI(request, env, cfg, url) {
+  const nonce = makeNonce();
+  if (!env.UI_PASSWORD || !env.SESSION_SECRET) {
+    return renderPage(503, 'Belum dikonfigurasi', '<h1>UI belum dikonfigurasi</h1><p>Set UI_PASSWORD dan SESSION_SECRET di Worker.</p>', nonce);
+  }
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+
+  if (path === '/_ui/login') {
+    if (request.method === 'POST') {
+      let given = '';
+      try {
+        given = String((await request.formData()).get('password') || '');
+      } catch {
+        /* treated as wrong password */
+      }
+      if (await passwordOk(env, given)) {
+        const token = await makeSession(env, cfg.sessionDays);
+        return redirect('/_ui/', { 'Set-Cookie': sessionCookie(token, Math.floor(cfg.sessionDays * 86400)) });
+      }
+      if (cfg.loginDelayMs > 0) await new Promise((r) => setTimeout(r, cfg.loginDelayMs));
+      return loginPage(nonce, true);
+    }
+    return loginPage(nonce, false);
+  }
+
+  if (!(await hasValidSession(request, env))) {
+    return request.method === 'GET' || request.method === 'HEAD'
+      ? redirect('/_ui/login')
+      : new Response('Forbidden', { status: 403 });
+  }
+
+  if (path === '/_ui/logout') {
+    if (request.method !== 'POST') return redirect('/_ui/');
+    return redirect('/_ui/login', { 'Set-Cookie': sessionCookie('', 0) });
+  }
+
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    return new Response('Method not allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+  }
+
+  if (path === '/_ui') return homePage(cfg, nonce);
+
+  if (path.startsWith('/_ui/browse/')) {
+    const segs = parsePath(path.slice('/_ui/browse'.length));
+    if (segs && segs.length && Object.hasOwn(cfg.roots, segs[0])) {
+      const [alias, ...rest] = segs;
+      const folder = await resolvePath(env, cfg, alias, rest, { fresh: true });
+      if (folder && folder.mimeType === FOLDER_MIME) {
+        const items = await listChildren(env, folder.id);
+        return browsePage(url, cfg, alias, rest, items, nonce);
+      }
+    }
+    return renderPage(404, 'Tidak ditemukan', '<h1>Folder tidak ditemukan</h1><p><a href="/_ui/">Kembali</a></p>', nonce);
+  }
+
+  return renderPage(404, 'Tidak ditemukan', '<h1>Tidak ditemukan</h1><p><a href="/_ui/">Kembali</a></p>', nonce);
+}
+
+// ---------------------------------------------------------------- entry point
+
+export default {
+  async fetch(request, env) {
+    try {
+      const cfg = loadConfig(env);
+      const url = new URL(request.url);
+      if (url.pathname === '/robots.txt') {
+        return new Response('User-agent: *\nDisallow: /\n', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+      }
+      if (url.pathname === '/_ui' || url.pathname.startsWith('/_ui/')) {
+        return await handleUI(request, env, cfg, url);
+      }
+      return await servePublic(request, env, cfg, url);
+    } catch (err) {
+      if (err instanceof ConfigError) {
+        console.error(`config error: ${err.message}`);
+        return new Response('Server misconfigured', { status: 500 });
+      }
+      console.error(`upstream error: ${err && err.message}`);
+      return new Response('Upstream error', { status: 502 });
+    }
+  },
+};
