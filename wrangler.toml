@@ -1,0 +1,27 @@
+# Only needed if you deploy with wrangler. The dashboard "paste worker.js" route needs none of this.
+name = "gdrive-static-hosting"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# Do not expose the Worker on <name>.<account>.workers.dev; use your own domain instead.
+workers_dev = false
+
+# Attach your own subdomain (replace the placeholder, then uncomment):
+# routes = [
+#   { pattern = "files.example.com", custom_domain = true }
+# ]
+
+# Non-secret variables. If you deploy with wrangler, keep them here so a deploy does not
+# overwrite what you set in the dashboard. Replace the placeholders.
+# [vars]
+# ROOTS = '{"sertifikat":"FOLDER_ID_1","arsip":"FOLDER_ID_2"}'
+# CLIENT_ID = "your-oauth-client-id.apps.googleusercontent.com"
+# MAX_BYTES = "26214400"
+# ALLOWED_HOSTS = ""
+# CACHE_TTL = "3600"
+
+# Secrets are never stored in this file. Set them with:
+#   wrangler secret put CLIENT_SECRET
+#   wrangler secret put REFRESH_TOKEN
+#   wrangler secret put UI_PASSWORD
+#   wrangler secret put SESSION_SECRET

@@ -1,0 +1,14 @@
+{
+  "name": "gdrive-static-hosting",
+  "version": "0.1.0",
+  "description": "Cloudflare Worker that serves small files from private Google Drive folders at clean URLs, with a password-protected UI.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
