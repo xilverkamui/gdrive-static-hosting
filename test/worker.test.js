@@ -6,6 +6,33 @@ import assert from 'node:assert/strict';
 let worker;
 let importCounter = 0;
 
+// ------------------------------------------------------------------ Cloudflare Access test keys
+
+const rsaParams = { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' };
+async function makeKeyPair() {
+  const pair = await crypto.subtle.generateKey(rsaParams, true, ['sign', 'verify']);
+  return { pair, jwk: await crypto.subtle.exportKey('jwk', pair.publicKey) };
+}
+const access = await makeKeyPair(); // the "Cloudflare" signing key (kid k1)
+const stranger = await makeKeyPair(); // a different key an attacker might use
+
+const b64u = (v) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
+const nowSec = () => Math.floor(Date.now() / 1000);
+
+async function signJwt(claims = {}, { key = access.pair.privateKey, kid = 'k1', alg = 'RS256' } = {}) {
+  const full = {
+    iss: 'https://myteam.cloudflareaccess.com',
+    aud: ['aud123'],
+    exp: nowSec() + 300,
+    email: 'me@example.com',
+    ...claims,
+  };
+  const h = b64u({ alg, kid, typ: 'JWT' });
+  const p = b64u(full);
+  const sig = Buffer.from(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, new TextEncoder().encode(`${h}.${p}`))).toString('base64url');
+  return `${h}.${p}.${sig}`;
+}
+
 // ------------------------------------------------------------------ mock Google
 
 const FOLDER = 'application/vnd.google-apps.folder';
@@ -44,6 +71,7 @@ function buildWorld() {
 
 let world;
 let calls;
+let certsBody;
 
 function installMockFetch() {
   globalThis.fetch = async (input, init = {}) => {
@@ -53,6 +81,10 @@ function installMockFetch() {
       const body = new URLSearchParams(init.body);
       if (body.get('refresh_token') !== 'rt') return new Response('{}', { status: 400 });
       return Response.json({ access_token: 'tok', expires_in: 3600 });
+    }
+    if (url.hostname === 'myteam.cloudflareaccess.com' && url.pathname === '/cdn-cgi/access/certs') {
+      calls.certs++;
+      return Response.json(certsBody);
     }
     assert.equal(url.hostname, 'www.googleapis.com');
     const auth = new Headers(init.headers).get('Authorization');
@@ -124,7 +156,8 @@ async function login(env = baseEnv()) {
 beforeEach(async () => {
   worker = (await import(`../worker.js?fresh=${importCounter++}`)).default;
   world = buildWorld();
-  calls = { token: 0, list: 0, media: 0 };
+  calls = { token: 0, list: 0, media: 0, certs: 0 };
+  certsBody = { keys: [{ ...access.jwk, kid: 'k1', alg: 'RS256', use: 'sig' }] };
   installMockFetch();
 });
 
@@ -329,7 +362,7 @@ test('tampered, expired or password-changed sessions are rejected', async () => 
   assert.equal((await get('/_ui/', other, { Cookie: cookie })).status, 302);
 
   const realNow = Date.now;
-  Date.now = () => realNow() + 8 * 86400 * 1000;
+  Date.now = () => realNow() + 31 * 60 * 1000;
   try {
     assert.equal((await get('/_ui/', baseEnv(), { Cookie: cookie })).status, 302);
   } finally {
@@ -527,4 +560,204 @@ test('every UI page renders fully translated in both languages (no missing keys)
       assert.match(page, new RegExp(`<html lang="${lang}"`), `${lang}/${name}`);
     }
   }
+});
+
+
+// ------------------------------------------------------------------ session length
+
+test('login session defaults to 30 minutes and SESSION_MINUTES overrides it', async () => {
+  const { res } = await login();
+  assert.match(res.headers.get('set-cookie'), /Max-Age=1800/);
+  const { res: res2 } = await login(baseEnv({ SESSION_MINUTES: '10' }));
+  assert.match(res2.headers.get('set-cookie'), /Max-Age=600/);
+});
+
+test('session is valid at 29 minutes and expired at 31 minutes', async () => {
+  const { cookie } = await login();
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 29 * 60 * 1000;
+    assert.equal((await get('/_ui/', baseEnv(), { Cookie: cookie })).status, 200);
+    Date.now = () => realNow() + 31 * 60 * 1000;
+    assert.equal((await get('/_ui/', baseEnv(), { Cookie: cookie })).status, 302);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+// ------------------------------------------------------------------ AUTH_MODE=access
+
+const accessEnv = (over = {}) =>
+  baseEnv({
+    AUTH_MODE: 'access',
+    ACCESS_TEAM_DOMAIN: 'myteam.cloudflareaccess.com',
+    ACCESS_AUD: 'aud123',
+    UI_PASSWORD: '', // not needed in access mode
+    SESSION_SECRET: '',
+    ...over,
+  });
+
+const withJwt = async (claims, opts, extra = {}) => ({ 'Cf-Access-Jwt-Assertion': await signJwt(claims, opts), ...extra });
+
+test('access mode: a valid Cloudflare Access token opens the UI without any password', async () => {
+  const home = await get('/_ui/', accessEnv(), await withJwt());
+  assert.equal(home.status, 200);
+  const page = await home.text();
+  assert.match(page, /arsip/);
+  assert.doesNotMatch(page, /name="password"/);
+
+  const browse = await get('/_ui/browse/arsip', accessEnv(), await withJwt());
+  assert.equal(browse.status, 200);
+  assert.match(await browse.text(), /data-copy="https:\/\/files\.example\.com\/arsip\/dup\.txt"/);
+});
+
+test('access mode: the team name alone is accepted and the certs URL is derived from it', async () => {
+  const res = await get('/_ui/', accessEnv({ ACCESS_TEAM_DOMAIN: 'MyTeam' }), await withJwt());
+  assert.equal(res.status, 200);
+  assert.equal(calls.certs, 1);
+});
+
+test('access mode: no token -> 403 (never the UI, never a Drive call)', async () => {
+  const res = await get('/_ui/', accessEnv());
+  assert.equal(res.status, 403);
+  assert.match(await res.text(), /Akses ditolak/);
+  assert.equal((await get('/_ui/browse/arsip', accessEnv())).status, 403);
+  assert.equal(calls.list, 0);
+  assert.equal(calls.token, 0);
+});
+
+test('access mode: rejects wrong audience, issuer, expired, not-yet-valid and missing exp', async () => {
+  const bad = [
+    { aud: ['other-app'] },
+    { aud: 'other-app' },
+    { aud: undefined },
+    { iss: 'https://evil.cloudflareaccess.com' },
+    { exp: nowSec() - 5 },
+    { exp: undefined },
+    { nbf: nowSec() + 3600 },
+  ];
+  for (const claims of bad) {
+    const res = await get('/_ui/', accessEnv(), await withJwt(claims));
+    assert.equal(res.status, 403, JSON.stringify(claims));
+  }
+  // a plain string audience that matches is fine
+  assert.equal((await get('/_ui/', accessEnv(), await withJwt({ aud: 'aud123' }))).status, 200);
+});
+
+test('access mode: rejects forged signatures, tampered payloads and algorithm tricks', async () => {
+  const forged = await withJwt({}, { key: stranger.pair.privateKey }); // signed by another key
+  assert.equal((await get('/_ui/', accessEnv(), forged)).status, 403);
+
+  const good = await signJwt();
+  const [h, , sig] = good.split('.');
+  const evilPayload = b64u({ iss: 'https://myteam.cloudflareaccess.com', aud: ['aud123'], exp: nowSec() + 99999 });
+  assert.equal((await get('/_ui/', accessEnv(), { 'Cf-Access-Jwt-Assertion': `${h}.${evilPayload}.${sig}` })).status, 403);
+
+  const none = `${b64u({ alg: 'none', kid: 'k1' })}.${b64u({ iss: 'https://myteam.cloudflareaccess.com', aud: ['aud123'], exp: nowSec() + 300 })}.`;
+  assert.equal((await get('/_ui/', accessEnv(), { 'Cf-Access-Jwt-Assertion': none })).status, 403);
+
+  const hs256 = await withJwt({}, { alg: 'HS256' });
+  assert.equal((await get('/_ui/', accessEnv(), hs256)).status, 403);
+
+  for (const junk of ['abc', 'a.b', 'a.b.c', '....', 'x'.repeat(9000)]) {
+    assert.equal((await get('/_ui/', accessEnv(), { 'Cf-Access-Jwt-Assertion': junk })).status, 403, junk.slice(0, 10));
+  }
+});
+
+test('access mode: unknown key id triggers one refetch, then rejects; rotated keys are picked up', async () => {
+  const unknown = await withJwt({}, { kid: 'nope' });
+  assert.equal((await get('/_ui/', accessEnv(), unknown)).status, 403);
+
+  // keys rotate: new kid appears in the certs endpoint
+  {
+    const realNow = Date.now;
+    try {
+      Date.now = () => realNow() + 2 * 60 * 1000; // past the 60 s refetch throttle
+      certsBody = { keys: [{ ...stranger.jwk, kid: 'k2', alg: 'RS256', use: 'sig' }] };
+      const rotated = await withJwt({}, { key: stranger.pair.privateKey, kid: 'k2' });
+      assert.equal((await get('/_ui/', accessEnv(), rotated)).status, 200);
+    } finally {
+      Date.now = realNow;
+    }
+  }
+});
+
+test('access mode: certs are cached across requests', async () => {
+  await get('/_ui/', accessEnv(), await withJwt());
+  await get('/_ui/browse/arsip', accessEnv(), await withJwt());
+  await get('/_ui/', accessEnv(), await withJwt());
+  assert.equal(calls.certs, 1);
+});
+
+test('access mode: password login is disabled and password sessions do not count', async () => {
+  const login = await worker.fetch(
+    new Request('https://files.example.com/_ui/login', { method: 'POST', body: new URLSearchParams({ password: 'correct horse' }) }),
+    accessEnv({ UI_PASSWORD: 'correct horse', SESSION_SECRET: 'sekret' }),
+  );
+  assert.equal(login.status, 302);
+  assert.equal(login.headers.get('location'), '/_ui/');
+  assert.equal(login.headers.get('set-cookie'), null);
+
+  const { cookie } = await (async () => {
+    const r = await worker.fetch(
+      new Request('https://files.example.com/_ui/login', { method: 'POST', body: new URLSearchParams({ password: 'correct horse' }) }),
+      baseEnv(),
+    );
+    return { cookie: (r.headers.get('set-cookie') || '').split(';')[0] };
+  })();
+  const res = await get('/_ui/', accessEnv({ UI_PASSWORD: 'correct horse', SESSION_SECRET: 'sekret' }), { Cookie: cookie });
+  assert.equal(res.status, 403);
+
+  assert.equal((await get('/_ui/login', accessEnv())).status, 302);
+});
+
+test('access mode: logout goes to the Cloudflare Access logout URL', async () => {
+  const headers = await withJwt();
+  const res = await worker.fetch(new Request('https://files.example.com/_ui/logout', { method: 'POST', headers }), accessEnv());
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/cdn-cgi/access/logout');
+  const unauth = await worker.fetch(new Request('https://files.example.com/_ui/logout', { method: 'POST' }), accessEnv());
+  assert.equal(unauth.status, 403);
+});
+
+test('access mode: missing team domain or audience fails closed with 503', async () => {
+  assert.equal((await get('/_ui/', accessEnv({ ACCESS_AUD: '' }), await withJwt())).status, 503);
+  assert.equal((await get('/_ui/', accessEnv({ ACCESS_TEAM_DOMAIN: '' }), await withJwt())).status, 503);
+  const page = await (await get('/_ui/', accessEnv({ ACCESS_AUD: '' }), { 'Accept-Language': 'en' })).text();
+  assert.match(page, /ACCESS_TEAM_DOMAIN and ACCESS_AUD/);
+});
+
+test('invalid AUTH_MODE or team domain is a config error, never a silent fallback', async () => {
+  for (const mode of ['none', 'off', 'disabled', 'false', 'acces']) {
+    const res = await get('/_ui/', baseEnv({ AUTH_MODE: mode }));
+    assert.equal(res.status, 500, mode);
+  }
+  for (const team of ['evil.com', 'myteam.cloudflareaccess.com.evil.com', 'a.b.cloudflareaccess.com', 'https://evil.com/x']) {
+    assert.equal((await get('/_ui/', accessEnv({ ACCESS_TEAM_DOMAIN: team }), await withJwt())).status, 500, team);
+  }
+  // AUTH_MODE is case-insensitive and ignores surrounding spaces
+  assert.equal((await get('/_ui/', accessEnv({ AUTH_MODE: ' Access ' }), await withJwt())).status, 200);
+});
+
+test('access mode does not change the public file zone', async () => {
+  const res = await get('/arsip/dup.txt', accessEnv());
+  assert.equal(res.status, 200);
+  assert.equal(await res.text(), 'new');
+  assert.equal(calls.certs, 0);
+});
+
+test('access mode pages are fully translated in both languages', async () => {
+  for (const lang of ['id', 'en']) {
+    const denied = await (await get('/_ui/', accessEnv(), { Cookie: `lang=${lang}` })).text();
+    const unconf = await (await get('/_ui/', accessEnv({ ACCESS_AUD: '' }), { Cookie: `lang=${lang}` })).text();
+    for (const page of [denied, unconf]) {
+      assert.doesNotMatch(page, /undefined/, lang);
+      assert.match(page, new RegExp(`<html lang="${lang}"`));
+    }
+  }
+});
+
+test('password mode ignores access settings', async () => {
+  const { cookie } = await login(baseEnv({ ACCESS_AUD: 'whatever', ACCESS_TEAM_DOMAIN: 'evil.com' }));
+  assert.match(cookie, /^sid=/);
 });

@@ -31,7 +31,7 @@ The UI is available in **Indonesian and English**. It follows the browser's `Acc
 - **The URL is the key.** Anyone who knows a file's URL can open it. For sensitive files (a CV, for example) put them in a **randomly named folder**, generated in the UI (12 characters, about 60 bits). To revoke access, rename that folder in Drive and the old URL stops working immediately.
 - Files at ordinary paths (`/certificates/name.pdf`) can be guessed. That is a deliberate trade-off for files that are fine to be public.
 - `noindex` and `robots.txt` only ask search engines not to index files. They are not protection.
-- The **UI password** is a single layer. Use a long, random password. A wrong password adds a 1 second delay. For an extra layer, put Cloudflare Access in front of `/_ui/*`.
+- **UI login has two modes.** *Password mode* (default) is a single layer: use a long, random password. A wrong password adds a 1 second delay, and a login lasts 30 minutes. *Access mode* (optional) hands the login to Cloudflare Access (email code or Google; stronger) and switches the password off; see [Optional: Cloudflare Access](#optional-cloudflare-access-instead-of-the-password). There is deliberately **no mode with no login at all**.
 - **Hotlink protection** (optional, off by default): set `ALLOWED_HOSTS` and images/scripts/CSS *embedded* from other sites are refused (403). Direct visits (clicking a link on LinkedIn, opening in a browser) are **never blocked**. This is a deterrent, not security: non-browser clients can fake the headers.
 - HTML and SVG are served as-is (they can run scripts). That is fine as long as only you fill the folders. **Use a dedicated subdomain** (for example `files.`) so it does not share cookies with your main site.
 - One Worker and one Google account serve every root. Do not mix personal archives with work files.
@@ -67,12 +67,15 @@ Make sure that account can read every folder you plan to use (share the folder w
 | `CLIENT_ID` | Variable | OAuth Client ID |
 | `CLIENT_SECRET` | **Secret** | OAuth Client secret |
 | `REFRESH_TOKEN` | **Secret** | Refresh token from step 1 |
-| `UI_PASSWORD` | **Secret** | UI login password (long and random) |
-| `SESSION_SECRET` | **Secret** | A long random string (32+ characters, e.g. `openssl rand -hex 32` or a password manager). The Worker uses it as a private "stamp" to sign the login cookie, so nobody can forge a login. You never type it anywhere. Treat it like a password |
+| `UI_PASSWORD` | **Secret** (password mode) | UI login password (long and random) |
+| `SESSION_SECRET` | **Secret** (password mode) | A long random string (32+ characters, e.g. `openssl rand -hex 32` or a password manager). The Worker uses it as a private "stamp" to sign the login cookie, so nobody can forge a login. You never type it anywhere. Treat it like a password |
 | `MAX_BYTES` | Variable, optional | Per-file size limit, default `26214400` (25 MB) |
 | `ALLOWED_HOSTS` | Variable, optional | Comma-separated domains allowed to embed files. Empty = hotlink protection off |
 | `CACHE_TTL` | Variable, optional | Seconds. Path→file cache and `Cache-Control`, default `3600` |
-| `SESSION_DAYS` | Variable, optional | Login session length, default `7` |
+| `SESSION_MINUTES` | Variable, optional | Login session length in password mode, default `30` (fixed from the moment you log in) |
+| `AUTH_MODE` | Variable, optional | `password` (default) or `access`. Any other value is a configuration error |
+| `ACCESS_TEAM_DOMAIN` | Variable, access mode | `<team>.cloudflareaccess.com` (the team name alone also works) |
+| `ACCESS_AUD` | Variable, access mode | The Access application's Audience (AUD) tag |
 | `DEFAULT_LANG` | Variable, optional | Fallback UI language, `id` (default) or `en` |
 
 Aliases may only contain letters, digits, `-` and `_`, and must not start with `_`. Changing `UI_PASSWORD` or `SESSION_SECRET` signs everyone out.
@@ -80,6 +83,35 @@ Aliases may only contain letters, digits, `-` and `_`, and must not start with `
 ### 4. Domain
 
 Attach a **Custom Domain** to the Worker, using a dedicated subdomain of a domain managed in Cloudflare (for example `files.yourdomain.com`). Then **disable the `workers.dev` route** so the Worker cannot be reached through another address. For a LinkedIn link that must last for years, a URL on your own domain is much safer than `workers.dev`.
+
+## Optional: Cloudflare Access instead of the password
+
+Password mode needs nothing except this Worker. **Access mode** replaces the password with [Cloudflare Access](https://developers.cloudflare.com/cloudflare-one/policies/access/): you log in with a one-time code sent to your email (or a Google/GitHub login), Cloudflare handles retries and keeps logs, and the Worker no longer needs `UI_PASSWORD` or `SESSION_SECRET`.
+
+**This is optional.** Cloudflare may ask you to add a payment method when you create the Zero Trust account, even though the Free plan costs nothing (as far as I know it covers up to 50 users, but I could not verify the current sign-up terms, so check the pricing page). If you do not want to enter a card, stay on password mode.
+
+Public file links are **not** affected: Access only guards `/_ui*`, so links you share (LinkedIn and so on) keep opening without any login. Never protect the whole hostname, or those links stop working.
+
+1. In the Cloudflare dashboard open **Zero Trust** (it may be labeled *Cloudflare One*). On first use, pick a team name (it becomes `<team>.cloudflareaccess.com`) and choose the **Free** plan.
+2. **Access → Applications → Add an application → Self-hosted.**
+   - Application domain: your Worker's hostname (for example `files.yourdomain.com`) with the path `_ui*`. This covers `/_ui` and everything under it. If the form rejects the wildcard, add two entries: `_ui` and `_ui/*`.
+   - Policy: action **Allow**, rule **Emails**, your own email address. Login method: **One-time PIN** (the default).
+   - Session duration: how long before Cloudflare asks you to log in again (for example 24 hours).
+3. Save, then copy the application's **Audience (AUD) tag** from its overview page.
+4. Set these Worker variables: `AUTH_MODE` = `access`, `ACCESS_TEAM_DOMAIN` = `<team>.cloudflareaccess.com`, `ACCESS_AUD` = the AUD tag. `UI_PASSWORD` and `SESSION_SECRET` are not used in this mode.
+5. Test it:
+   - Open a public file URL in a private window. It must still open without any login.
+   - Open `/_ui/` in a private window. You should land on the Cloudflare login page and then in the UI.
+   - **Log out** in the UI sends you to Cloudflare's logout page.
+
+Menu names and path rules in the Cloudflare dashboard may differ a little from the wording above.
+
+**Why it stays safe:** in access mode the Worker does not just assume Access is in front of it. It checks the signed token Access attaches (signature, issuer, audience, expiry). If the Access path is mistyped or bypassed, the UI shows "Access denied" instead of opening.
+
+**Troubleshooting**
+- "Access denied" after you logged in: check `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN`, and that the application covers `/_ui*` on the same hostname the Worker uses.
+- "UI is not configured": `ACCESS_TEAM_DOMAIN` or `ACCESS_AUD` is missing.
+- To go back to the password: set `AUTH_MODE` to `password` (or delete it) and set `UI_PASSWORD` and `SESSION_SECRET`.
 
 ## Usage
 

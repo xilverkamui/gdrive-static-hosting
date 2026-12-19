@@ -17,7 +17,7 @@ const DEFAULTS = {
   MAX_BYTES: 25 * 1024 * 1024, // per-file size limit
   CACHE_TTL: 3600, // seconds: path -> file id cache and browser Cache-Control
   LOGIN_DELAY_MS: 1000, // delay after a wrong password
-  SESSION_DAYS: 7,
+  SESSION_MINUTES: 30, // password-mode login session length
 };
 
 const VIDEO_EXT = new Set([
@@ -107,9 +107,31 @@ function loadConfig(env) {
     maxBytes: num(env.MAX_BYTES, DEFAULTS.MAX_BYTES),
     cacheTtl: num(env.CACHE_TTL, DEFAULTS.CACHE_TTL),
     loginDelayMs: num(env.LOGIN_DELAY_MS, DEFAULTS.LOGIN_DELAY_MS),
-    sessionDays: num(env.SESSION_DAYS, DEFAULTS.SESSION_DAYS),
+    sessionMinutes: num(env.SESSION_MINUTES, DEFAULTS.SESSION_MINUTES),
     defaultLang: env.DEFAULT_LANG === 'en' ? 'en' : 'id',
+    ...loadAuthConfig(env),
   };
+}
+
+// AUTH_MODE: "password" (default) or "access" (Cloudflare Access). There is deliberately no
+// mode that turns authentication off. Unknown values are a config error, not a silent fallback.
+function loadAuthConfig(env) {
+  const authMode = String(env.AUTH_MODE || 'password').trim().toLowerCase();
+  if (authMode !== 'password' && authMode !== 'access') {
+    throw new ConfigError('AUTH_MODE must be "password" or "access"');
+  }
+  let accessTeam = '';
+  if (authMode === 'access') {
+    let t = String(env.ACCESS_TEAM_DOMAIN || '').trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+    if (t) {
+      if (!t.includes('.')) t += '.cloudflareaccess.com'; // allow just the team name
+      if (!/^[a-z0-9-]+\.cloudflareaccess\.com$/.test(t)) {
+        throw new ConfigError('ACCESS_TEAM_DOMAIN must look like <team>.cloudflareaccess.com');
+      }
+      accessTeam = t;
+    }
+  }
+  return { authMode, accessTeam, accessAud: authMode === 'access' ? String(env.ACCESS_AUD || '').trim() : '' };
 }
 
 // ---------------------------------------------------------------- caches
@@ -374,6 +396,90 @@ async function servePublic(request, env, cfg, url) {
   return new Response(res.body, { status: res.status, headers });
 }
 
+// ---------------------------------------------------------------- Cloudflare Access (optional)
+
+// When AUTH_MODE=access, Cloudflare Access sits in front of /_ui* and adds a signed JWT in the
+// Cf-Access-Jwt-Assertion header. The Worker does not just trust that Access exists: it verifies
+// the signature (RS256, keys from the team's certs endpoint), issuer, audience and expiry, so a
+// mistyped Access path or a bypassed route fails closed instead of exposing the UI.
+
+const dec = new TextDecoder();
+
+function b64urlToBytes(str) {
+  const pad = '='.repeat((4 - (str.length % 4)) % 4);
+  const bin = atob(str.replace(/-/g, '+').replace(/_/g, '/') + pad);
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0));
+}
+
+let jwksCache = null; // { team, keys: Map<kid, CryptoKey>, fetched }
+
+async function loadJwks(team, force) {
+  const now = Date.now();
+  const same = jwksCache && jwksCache.team === team;
+  if (same && !force && now - jwksCache.fetched < 3_600_000) return jwksCache; // fresh for 1 hour
+  if (same && force && now - jwksCache.fetched < 60_000) return jwksCache; // throttle forced refetches
+
+  const res = await fetch(`https://${team}/cdn-cgi/access/certs`);
+  if (!res.ok) throw new Error(`access certs fetch failed (${res.status})`);
+  const { keys = [] } = await res.json();
+  const map = new Map();
+  for (const jwk of keys) {
+    if (jwk.kty !== 'RSA' || typeof jwk.kid !== 'string') continue;
+    try {
+      map.set(
+        jwk.kid,
+        await crypto.subtle.importKey(
+          'jwk',
+          { kty: 'RSA', n: jwk.n, e: jwk.e, alg: 'RS256', ext: true },
+          { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+          false,
+          ['verify'],
+        ),
+      );
+    } catch {
+      /* skip unusable key */
+    }
+  }
+  jwksCache = { team, keys: map, fetched: now };
+  return jwksCache;
+}
+
+async function hasValidAccessToken(request, cfg) {
+  const token = request.headers.get('Cf-Access-Jwt-Assertion');
+  if (!token || token.length > 8192) return false;
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+
+  let header, payload, signature;
+  try {
+    header = JSON.parse(dec.decode(b64urlToBytes(parts[0])));
+    payload = JSON.parse(dec.decode(b64urlToBytes(parts[1])));
+    signature = b64urlToBytes(parts[2]);
+  } catch {
+    return false;
+  }
+  if (!header || typeof header !== 'object' || header.alg !== 'RS256' || typeof header.kid !== 'string') return false;
+  if (!payload || typeof payload !== 'object') return false;
+
+  let jwks = await loadJwks(cfg.accessTeam, false);
+  let key = jwks.keys.get(header.kid);
+  if (!key) {
+    jwks = await loadJwks(cfg.accessTeam, true); // maybe the keys rotated
+    key = jwks.keys.get(header.kid);
+  }
+  if (!key) return false;
+
+  const ok = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, signature, enc.encode(`${parts[0]}.${parts[1]}`));
+  if (!ok) return false;
+
+  const now = Date.now() / 1000;
+  if (typeof payload.exp !== 'number' || payload.exp <= now) return false;
+  if (typeof payload.nbf === 'number' && payload.nbf > now + 30) return false;
+  if (payload.iss !== `https://${cfg.accessTeam}`) return false;
+  const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  return aud.includes(cfg.accessAud);
+}
+
 // ---------------------------------------------------------------- sessions
 
 const enc = new TextEncoder();
@@ -395,8 +501,8 @@ function safeEqual(a, b) {
 // so changing UI_PASSWORD (or SESSION_SECRET) logs everyone out.
 const sessionSig = (env, exp) => hmacHex(env.SESSION_SECRET, `session:${exp}:${env.UI_PASSWORD}`);
 
-async function makeSession(env, days) {
-  const exp = Math.floor(Date.now() / 1000) + Math.floor(days * 86400);
+async function makeSession(env, minutes) {
+  const exp = Math.floor(Date.now() / 1000) + Math.floor(minutes * 60);
   return `${exp}.${await sessionSig(env, exp)}`;
 }
 
@@ -432,6 +538,9 @@ const I18N = {
     copied: 'Tersalin',
     not_configured: 'UI belum dikonfigurasi',
     not_configured_hint: 'Set UI_PASSWORD dan SESSION_SECRET di Worker.',
+    access_not_configured_hint: 'Set ACCESS_TEAM_DOMAIN dan ACCESS_AUD di Worker.',
+    access_denied: 'Akses ditolak',
+    access_denied_hint: 'Token Cloudflare Access tidak ada atau tidak valid. Pastikan path /_ui* dilindungi Access, dan periksa ACCESS_TEAM_DOMAIN serta ACCESS_AUD.',
     no_roots: 'Belum ada root. Isi variabel ROOTS di Worker.',
     random_title: 'Nama folder acak',
     random_hint: 'Pakai sebagai nama folder di Drive untuk file yang URL-nya tidak boleh mudah ditebak.',
@@ -460,6 +569,9 @@ const I18N = {
     copied: 'Copied',
     not_configured: 'UI is not configured',
     not_configured_hint: 'Set UI_PASSWORD and SESSION_SECRET on the Worker.',
+    access_not_configured_hint: 'Set ACCESS_TEAM_DOMAIN and ACCESS_AUD on the Worker.',
+    access_denied: 'Access denied',
+    access_denied_hint: 'The Cloudflare Access token is missing or invalid. Make sure /_ui* is protected by Access, and check ACCESS_TEAM_DOMAIN and ACCESS_AUD.',
     no_roots: 'No roots yet. Set the ROOTS variable on the Worker.',
     random_title: 'Random folder name',
     random_hint: 'Use it as a folder name in Drive for files whose URL must not be easy to guess.',
@@ -683,44 +795,60 @@ async function handleUI(request, env, cfg, url) {
     return redirect(url.pathname + (qs ? `?${qs}` : ''), { 'Set-Cookie': langCookie(wanted) });
   }
 
-  if (!env.UI_PASSWORD || !env.SESSION_SECRET) {
-    return renderPage(
-      503,
-      T.not_configured,
-      `<h1>${esc(T.not_configured)}</h1><p>${esc(T.not_configured_hint)}</p>`,
-      nonce,
-      lang,
-    );
+  const accessMode = cfg.authMode === 'access';
+  const unconfigured = (hint) =>
+    renderPage(503, T.not_configured, `<h1>${esc(T.not_configured)}</h1><p>${esc(hint)}</p>`, nonce, lang);
+
+  if (accessMode) {
+    if (!cfg.accessTeam || !cfg.accessAud) return unconfigured(T.access_not_configured_hint);
+  } else if (!env.UI_PASSWORD || !env.SESSION_SECRET) {
+    return unconfigured(T.not_configured_hint);
   }
   const path = url.pathname.replace(/\/+$/, '') || '/';
 
-  if (path === '/_ui/login') {
-    if (request.method === 'POST') {
-      let given = '';
-      try {
-        given = String((await request.formData()).get('password') || '');
-      } catch {
-        /* treated as wrong password */
-      }
-      if (await passwordOk(env, given)) {
-        const token = await makeSession(env, cfg.sessionDays);
-        return redirect('/_ui/', { 'Set-Cookie': sessionCookie(token, Math.floor(cfg.sessionDays * 86400)) });
-      }
-      if (cfg.loginDelayMs > 0) await new Promise((r) => setTimeout(r, cfg.loginDelayMs));
-      return loginPage(nonce, lang, true);
+  if (accessMode) {
+    // Password login is off. Cloudflare Access does the login; we only verify its token.
+    if (path === '/_ui/login') return redirect('/_ui/');
+    if (!(await hasValidAccessToken(request, cfg))) {
+      return renderPage(
+        403,
+        T.access_denied,
+        `<h1>${esc(T.access_denied)}</h1><p>${esc(T.access_denied_hint)}</p>`,
+        nonce,
+        lang,
+      );
     }
-    return loginPage(nonce, lang, false);
-  }
+  } else {
+    if (path === '/_ui/login') {
+      if (request.method === 'POST') {
+        let given = '';
+        try {
+          given = String((await request.formData()).get('password') || '');
+        } catch {
+          /* treated as wrong password */
+        }
+        if (await passwordOk(env, given)) {
+          const token = await makeSession(env, cfg.sessionMinutes);
+          return redirect('/_ui/', { 'Set-Cookie': sessionCookie(token, Math.floor(cfg.sessionMinutes * 60)) });
+        }
+        if (cfg.loginDelayMs > 0) await new Promise((r) => setTimeout(r, cfg.loginDelayMs));
+        return loginPage(nonce, lang, true);
+      }
+      return loginPage(nonce, lang, false);
+    }
 
-  if (!(await hasValidSession(request, env))) {
-    return request.method === 'GET' || request.method === 'HEAD'
-      ? redirect('/_ui/login')
-      : new Response('Forbidden', { status: 403 });
+    if (!(await hasValidSession(request, env))) {
+      return request.method === 'GET' || request.method === 'HEAD'
+        ? redirect('/_ui/login')
+        : new Response('Forbidden', { status: 403 });
+    }
   }
 
   if (path === '/_ui/logout') {
     if (request.method !== 'POST') return redirect('/_ui/');
-    return redirect('/_ui/login', { 'Set-Cookie': sessionCookie('', 0) });
+    return accessMode
+      ? redirect('/cdn-cgi/access/logout')
+      : redirect('/_ui/login', { 'Set-Cookie': sessionCookie('', 0) });
   }
 
   if (request.method !== 'GET' && request.method !== 'HEAD') {
