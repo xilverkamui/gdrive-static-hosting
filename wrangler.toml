@@ -16,9 +16,9 @@ workers_dev = false
 # [vars]
 # ROOTS = '{"sertifikat":"FOLDER_ID_1","arsip":"FOLDER_ID_2"}'
 # CLIENT_ID = "your-oauth-client-id.apps.googleusercontent.com"
-# MAX_BYTES = "26214400"
+# MAX_MB = "25"
 # ALLOWED_HOSTS = ""
-# CACHE_TTL = "3600"
+# CACHE_TTL_MINUTES = "60"
 
 # Secrets are never stored in this file. Set them with:
 #   wrangler secret put CLIENT_SECRET

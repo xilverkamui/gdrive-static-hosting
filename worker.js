@@ -14,8 +14,8 @@ const DRIVE = 'https://www.googleapis.com/drive/v3/files';
 const FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 const DEFAULTS = {
-  MAX_BYTES: 25 * 1024 * 1024, // per-file size limit
-  CACHE_TTL: 3600, // seconds: path -> file id cache and browser Cache-Control
+  MAX_MB: 25, // per-file size limit, in megabytes (1 MB = 1024 * 1024 bytes)
+  CACHE_TTL_MINUTES: 60, // path -> file id cache and browser Cache-Control, in minutes
   LOGIN_DELAY_MS: 1000, // delay after a wrong password
   SESSION_MINUTES: 30, // password-mode login session length
 };
@@ -104,8 +104,8 @@ function loadConfig(env) {
   return {
     roots,
     allowedHosts,
-    maxBytes: num(env.MAX_BYTES, DEFAULTS.MAX_BYTES),
-    cacheTtl: num(env.CACHE_TTL, DEFAULTS.CACHE_TTL),
+    maxBytes: Math.round(num(env.MAX_MB, DEFAULTS.MAX_MB) * 1024 * 1024),
+    cacheTtl: Math.round(num(env.CACHE_TTL_MINUTES, DEFAULTS.CACHE_TTL_MINUTES) * 60), // seconds internally
     loginDelayMs: num(env.LOGIN_DELAY_MS, DEFAULTS.LOGIN_DELAY_MS),
     sessionMinutes: num(env.SESSION_MINUTES, DEFAULTS.SESSION_MINUTES),
     defaultLang: env.DEFAULT_LANG === 'en' ? 'en' : 'id',
