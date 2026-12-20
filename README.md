@@ -69,9 +69,9 @@ Make sure that account can read every folder you plan to use (share the folder w
 | `REFRESH_TOKEN` | **Secret** | Refresh token from step 1 |
 | `UI_PASSWORD` | **Secret** (password mode) | UI login password (long and random) |
 | `SESSION_SECRET` | **Secret** (password mode) | A long random string (32+ characters, e.g. `openssl rand -hex 32` or a password manager). The Worker uses it as a private "stamp" to sign the login cookie, so nobody can forge a login. You never type it anywhere. Treat it like a password |
-| `MAX_BYTES` | Variable, optional | Per-file size limit, default `26214400` (25 MB) |
+| `MAX_MB` | Variable, optional | Per-file size limit in megabytes, default `25` (decimals allowed, e.g. `0.5`) |
 | `ALLOWED_HOSTS` | Variable, optional | Comma-separated domains allowed to embed files. Empty = hotlink protection off |
-| `CACHE_TTL` | Variable, optional | Seconds. Path→file cache and `Cache-Control`, default `3600` |
+| `CACHE_TTL_MINUTES` | Variable, optional | Minutes. Path→file cache and `Cache-Control`, default `60` |
 | `SESSION_MINUTES` | Variable, optional | Login session length in password mode, default `30` (fixed from the moment you log in) |
 | `AUTH_MODE` | Variable, optional | `password` (default) or `access`. Any other value is a configuration error |
 | `ACCESS_TEAM_DOMAIN` | Variable, access mode | `<team>.cloudflareaccess.com` (the team name alone also works) |
@@ -123,7 +123,7 @@ Menu names and path rules in the Cloudflare dashboard may differ a little from t
 
 - File names are matched by Drive. If two files in one folder have the same name, the **newest** one is served.
 - Native Google Docs/Sheets/Slides and Drive shortcuts are not supported. Upload them as PDF or regular files.
-- A file replaced in Drive may keep showing the old version until `CACHE_TTL` expires (1 hour by default). Lowering `CACHE_TTL` makes updates appear sooner but adds Drive API calls.
+- A file replaced in Drive may keep showing the old version until `CACHE_TTL_MINUTES` expires (60 minutes by default). Lowering `CACHE_TTL_MINUTES` makes updates appear sooner but adds Drive API calls.
 - File contents are not cached in the Worker. Every download calls the Drive API. That is fine for light use, not for heavy traffic.
 - `Range` requests are forwarded, so large PDFs can open progressively in the browser.
 - The UI always reads Drive directly (no cache), so new files show up immediately.

@@ -131,7 +131,7 @@ const baseEnv = (over = {}) => ({
   CLIENT_ID: 'cid',
   CLIENT_SECRET: 'cs',
   REFRESH_TOKEN: 'rt',
-  MAX_BYTES: '100',
+  MAX_MB: '0.0001', // about 105 bytes, so the 200-byte mock file counts as too large
   LOGIN_DELAY_MS: '0',
   UI_PASSWORD: 'correct horse',
   SESSION_SECRET: 'sekret',
@@ -172,7 +172,22 @@ test('serves a file with correct headers', async () => {
   assert.match(res.headers.get('content-disposition'), /^inline; filename="dale carnegie.pdf"/);
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
   assert.match(res.headers.get('x-robots-tag'), /noindex/);
-  assert.match(res.headers.get('cache-control'), /max-age=3600/);
+  assert.match(res.headers.get('cache-control'), /max-age=3600/); // default 60 minutes
+});
+
+test('CACHE_TTL_MINUTES sets Cache-Control in seconds', async () => {
+  const res = await get('/arsip/sertifikat/dale%20carnegie.pdf', baseEnv({ CACHE_TTL_MINUTES: '5' }));
+  assert.match(res.headers.get('cache-control'), /max-age=300/);
+});
+
+test('MAX_MB defaults to 25 MB and is read in megabytes', async () => {
+  const env = baseEnv();
+  delete env.MAX_MB;
+  // 200-byte mock file is far below the 25 MB default
+  assert.equal((await get('/arsip/besar.pdf', env)).status, 200);
+  // 1 MB limit still allows it; a tiny limit blocks it
+  assert.equal((await get('/arsip/besar.pdf', baseEnv({ MAX_MB: '1' }))).status, 200);
+  assert.equal((await get('/arsip/besar.pdf', baseEnv({ MAX_MB: '0.0001' }))).status, 404);
 });
 
 test('second alias maps to a different root folder', async () => {
@@ -202,10 +217,10 @@ test('videos are blocked by extension and by Drive mime type', async () => {
   assert.equal((await get('/arsip/clip.bin')).status, 404);
 });
 
-test('files over MAX_BYTES and Google-native docs are not served', async () => {
+test('files over MAX_MB and Google-native docs are not served', async () => {
   assert.equal((await get('/arsip/besar.pdf')).status, 404);
   assert.equal((await get('/arsip/dokumen')).status, 404);
-  assert.equal((await get('/arsip/besar.pdf', baseEnv({ MAX_BYTES: '1000' }))).status, 200);
+  assert.equal((await get('/arsip/besar.pdf', baseEnv({ MAX_MB: '0.001' }))).status, 200);
 });
 
 test('duplicate names: newest file wins', async () => {
