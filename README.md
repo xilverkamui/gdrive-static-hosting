@@ -92,19 +92,25 @@ Password mode needs nothing except this Worker. **Access mode** replaces the pas
 
 Public file links are **not** affected: Access only guards `/_ui*`, so links you share (LinkedIn and so on) keep opening without any login. Never protect the whole hostname, or those links stop working.
 
-1. In the Cloudflare dashboard open **Zero Trust** (it may be labeled *Cloudflare One*). On first use, pick a team name (it becomes `<team>.cloudflareaccess.com`) and choose the **Free** plan.
-2. **Access → Applications → Add an application → Self-hosted.**
-   - Application domain: your Worker's hostname (for example `files.yourdomain.com`) with the path `_ui*`. This covers `/_ui` and everything under it. If the form rejects the wildcard, add two entries: `_ui` and `_ui/*`.
-   - Policy: action **Allow**, rule **Emails**, your own email address. Login method: **One-time PIN** (the default).
-   - Session duration: how long before Cloudflare asks you to log in again (for example 24 hours).
-3. Save, then copy the application's **Audience (AUD) tag** from its overview page.
+**Before you start:** attach a Custom Domain to the Worker first (see Setup). The Access application needs a hostname on a domain in your Cloudflare account, and the path rule `_ui*` only makes sense on your own hostname. Using `*.workers.dev` for this is not covered by this guide and was not verified.
+
+**Do not use the one-click "Protect" / "Protect all Workers" Access options in the Workers dashboard.** They protect the whole hostname, and your public file links would then ask for a login. Create the application below instead, limited to the `_ui*` path.
+
+1. In the Cloudflare dashboard open **Zero Trust** (it may be labeled *Cloudflare One*). On first use, create the organization: pick a team name (it becomes `<team>.cloudflareaccess.com`) and choose the **Free** plan.
+2. Go to **Access controls → Applications → Create new application → Self-hosted and private**, then **Add public hostname**:
+   - **Domain**: choose your Worker's domain from the list (for example `yourdomain.com`), with the subdomain and path matching the Worker (for example `files` and path `_ui*`). This covers `/_ui` and everything under it. If the form rejects the wildcard, add two entries: `_ui` and `_ui/*`.
+   - **Access policies**: add or create a policy with action **Allow** and rule **Emails** set to your own email address. All applications are deny-by-default, so without an Allow policy nobody gets in.
+   - **Identity providers**: keep **One-time PIN** (the default). Leave "Apply instant authentication" off unless you use only one provider.
+   - **Session Duration**: how long before Cloudflare asks you to log in again (for example 24 hours).
+   - Select **Create**.
+3. Copy the application's **Application Audience (AUD) Tag**: **Access controls → Applications → Configure** on your application, then look under **Basic information** or **Additional settings** (the tab name differs between dashboard versions). The tag does not change unless you delete and recreate the application.
 4. Set these Worker variables: `AUTH_MODE` = `access`, `ACCESS_TEAM_DOMAIN` = `<team>.cloudflareaccess.com`, `ACCESS_AUD` = the AUD tag. `UI_PASSWORD` and `SESSION_SECRET` are not used in this mode.
 5. Test it:
    - Open a public file URL in a private window. It must still open without any login.
    - Open `/_ui/` in a private window. You should land on the Cloudflare login page and then in the UI.
    - **Log out** in the UI sends you to Cloudflare's logout page.
 
-Menu names and path rules in the Cloudflare dashboard may differ a little from the wording above.
+These steps follow the Cloudflare documentation as of December 2026. Nothing here was tried on a real account, and menu names change often, so if a label differs, follow the closest one.
 
 **Why it stays safe:** in access mode the Worker does not just assume Access is in front of it. It checks the signed token Access attaches (signature, issuer, audience, expiry). If the Access path is mistyped or bypassed, the UI shows "Access denied" instead of opening.
 
