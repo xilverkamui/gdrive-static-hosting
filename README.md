@@ -111,7 +111,7 @@ Public file links are **not** affected: Access only guards `/_ui*`, so links you
    - Then do step 4. After that, a single Access login opens the UI.
    - **Log out** in the UI sends you to Cloudflare's logout page.
 
-These steps follow the Cloudflare documentation as of December 2026. Nothing here was tried on a real account, and menu names change often, so if a label differs, follow the closest one.
+These steps follow the Cloudflare documentation as of December 2026. Creating the application, the policy and finding the AUD tag were confirmed on a real dashboard; the full login flow with `AUTH_MODE=access` has not been confirmed yet. Menu names change often, so if a label differs, follow the closest one.
 
 **Access sits in front of the Worker.** While the Access application exists, `/_ui*` needs the Access login no matter what `AUTH_MODE` says. `AUTH_MODE=password` does not turn Access off; you would log in twice. To use only the password, delete or disable the Access application.
 
