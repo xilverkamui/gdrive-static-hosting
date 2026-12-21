@@ -146,6 +146,7 @@ Common reasons:
 
 ## Behavior worth knowing
 
+- Opening the bare hostname (`https://files.yourdomain.com/`) redirects to `/_ui/`, which asks for login. Public file links are unaffected, and folder URLs still return the same 404 as any missing path.
 - File names are matched by Drive. If two files in one folder have the same name, the **newest** one is served.
 - Native Google Docs/Sheets/Slides and Drive shortcuts are not supported. Upload them as PDF or regular files.
 - A file replaced in Drive may keep showing the old version until `CACHE_TTL_MINUTES` expires (60 minutes by default). Lowering `CACHE_TTL_MINUTES` makes updates appear sooner but adds Drive API calls.
