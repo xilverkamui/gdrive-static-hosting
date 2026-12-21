@@ -892,6 +892,10 @@ export default {
       if (url.pathname === '/robots.txt') {
         return new Response('User-agent: *\nDisallow: /\n', { headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
       }
+      // The bare hostname has no content of its own: send the owner to the UI (which is login-protected).
+      if (url.pathname === '/' && (request.method === 'GET' || request.method === 'HEAD')) {
+        return new Response(null, { status: 302, headers: { Location: '/_ui/', 'Cache-Control': 'no-store' } });
+      }
       if (url.pathname === '/_ui' || url.pathname.startsWith('/_ui/')) {
         return await handleUI(request, env, cfg, url);
       }

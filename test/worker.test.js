@@ -199,7 +199,7 @@ test('second alias maps to a different root folder', async () => {
 
 test('folder URL, missing path and unknown alias all return the same 404', async () => {
   const bodies = [];
-  for (const p of ['/arsip/sertifikat', '/arsip/sertifikat/', '/arsip/nope.pdf', '/unknown/x.pdf', '/', '/arsip']) {
+  for (const p of ['/arsip/sertifikat', '/arsip/sertifikat/', '/arsip/nope.pdf', '/unknown/x.pdf', '/arsip']) {
     const res = await get(p);
     assert.equal(res.status, 404, p);
     bodies.push(await res.text());
@@ -301,6 +301,19 @@ test('config errors are logged with a reason but the response stays generic', as
   }
   assert.ok(logs.some((l) => /ROOTS is not valid JSON/.test(l)));
   assert.ok(!logs.some((l) => /ROOT1/.test(l)), 'folder ids must not be logged');
+});
+
+test('the bare hostname redirects to the UI, nothing else changes', async () => {
+  const res = await get('/');
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), '/_ui/');
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+  // alias-only, folder and unknown paths keep the uniform 404
+  assert.equal((await get('/arsip')).status, 404);
+  assert.equal((await get('/arsip/')).status, 404);
+  assert.equal((await get('/nope/x.txt')).status, 404);
+  // other methods on / are not redirected
+  assert.equal((await get('/', baseEnv(), {}, 'POST')).status, 405);
 });
 
 test('invalid ROOTS gives 500 without details', async () => {
