@@ -63,7 +63,7 @@ Make sure that account can read every folder you plan to use (share the folder w
 
 | Name | Type | Value |
 |---|---|---|
-| `ROOTS` | Variable | JSON map of alias → folder ID, e.g. `{"certificates":"1AbC...","archive":"1XyZ..."}` |
+| `ROOTS` | Variable | JSON map of alias → folder ID, e.g. `{"certificates":"1AbC...","archive":"1XyZ..."}`. Use double quotes only, and folder IDs only (the part after `/folders/`, not the full URL). Type "Text" or "JSON" both work |
 | `CLIENT_ID` | Variable | OAuth Client ID |
 | `CLIENT_SECRET` | **Secret** | OAuth Client secret |
 | `REFRESH_TOKEN` | **Secret** | Refresh token from step 1 |
@@ -112,6 +112,21 @@ Menu names and path rules in the Cloudflare dashboard may differ a little from t
 - "Access denied" after you logged in: check `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN`, and that the application covers `/_ui*` on the same hostname the Worker uses.
 - "UI is not configured": `ACCESS_TEAM_DOMAIN` or `ACCESS_AUD` is missing.
 - To go back to the password: set `AUTH_MODE` to `password` (or delete it) and set `UI_PASSWORD` and `SESSION_SECRET`.
+
+## Troubleshooting: "Server misconfigured"
+
+The page shows only this generic text on purpose. The real reason is written to the Worker log, without any secret or folder ID. To read it, open the Worker in the Cloudflare dashboard, go to **Observability / Logs** (real-time logs), reload the page, and look for a line starting with `config error:`. With wrangler: `npx wrangler tail`. Menu names may differ a little.
+
+Common reasons:
+
+| Log message | Fix |
+|---|---|
+| `ROOTS is not valid JSON ...` | Use double quotes only, no trailing comma, nothing pasted around it |
+| `ROOTS must be a JSON object` | Use `{...}`, not a list or a plain string |
+| `Invalid ROOTS alias: ...` | Aliases: letters, digits, `-`, `_`; must start with a letter or digit |
+| `Invalid folder id for alias: ...` | Folder ID only, not the full URL, no spaces |
+| `AUTH_MODE must be "password" or "access"` | Fix the value or remove the variable |
+| `ACCESS_TEAM_DOMAIN must look like ...` | Use `<team>.cloudflareaccess.com` or just the team name |
 
 ## Usage
 

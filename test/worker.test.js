@@ -279,6 +279,30 @@ test('robots.txt disallows everything', async () => {
   assert.match(await res.text(), /Disallow: \//);
 });
 
+test('ROOTS works as a JSON object too (dashboard "JSON" variable type)', async () => {
+  const res = await get('/arsip/x.txt', baseEnv({ ROOTS: { arsip: 'ROOT1', stiker: 'ROOT2' } }));
+  assert.notEqual(res.status, 500);
+  const bad = await get('/arsip/x.txt', baseEnv({ ROOTS: { arsip: 'https://drive.google.com/x' } }));
+  assert.equal(bad.status, 500);
+  const arr = await get('/arsip/x.txt', baseEnv({ ROOTS: ['a'] }));
+  assert.equal(arr.status, 500);
+});
+
+test('config errors are logged with a reason but the response stays generic', async () => {
+  const logs = [];
+  const realErr = console.error;
+  console.error = (...a) => logs.push(a.join(' '));
+  try {
+    const res = await get('/arsip/x.txt', baseEnv({ ROOTS: "{'arsip':'ROOT1'}" }));
+    assert.equal(res.status, 500);
+    assert.equal(await res.text(), 'Server misconfigured');
+  } finally {
+    console.error = realErr;
+  }
+  assert.ok(logs.some((l) => /ROOTS is not valid JSON/.test(l)));
+  assert.ok(!logs.some((l) => /ROOT1/.test(l)), 'folder ids must not be logged');
+});
+
 test('invalid ROOTS gives 500 without details', async () => {
   const res = await get('/arsip/x.txt', baseEnv({ ROOTS: '{not json' }));
   assert.equal(res.status, 500);
