@@ -76,11 +76,17 @@ function loadConfig(env) {
     return Number.isFinite(n) && n >= 0 ? n : d;
   };
 
-  let parsed;
-  try {
-    parsed = JSON.parse(env.ROOTS || '{}');
-  } catch {
-    throw new ConfigError('ROOTS is not valid JSON');
+  // The dashboard's "JSON" variable type hands the Worker an object, "Text" hands it a string.
+  // Accept both so the choice of type does not matter.
+  let parsed = env.ROOTS;
+  if (parsed === undefined || parsed === null || parsed === '') {
+    parsed = {};
+  } else if (typeof parsed === 'string') {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      throw new ConfigError('ROOTS is not valid JSON (check quotes, commas and that nothing else is pasted around it)');
+    }
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new ConfigError('ROOTS must be a JSON object');
