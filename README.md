@@ -97,26 +97,30 @@ Public file links are **not** affected: Access only guards `/_ui*`, so links you
 **Do not use the one-click "Protect" / "Protect all Workers" Access options in the Workers dashboard.** They protect the whole hostname, and your public file links would then ask for a login. Create the application below instead, limited to the `_ui*` path.
 
 1. In the Cloudflare dashboard open **Zero Trust** (it may be labeled *Cloudflare One*). On first use, create the organization: pick a team name (it becomes `<team>.cloudflareaccess.com`) and choose the **Free** plan.
-2. Go to **Access controls → Applications → Create new application → Self-hosted and private**, then **Add public hostname**:
-   - **Domain**: choose your Worker's domain from the list (for example `yourdomain.com`), with the subdomain and path matching the Worker (for example `files` and path `_ui*`). This covers `/_ui` and everything under it. If the form rejects the wildcard, add two entries: `_ui` and `_ui/*`.
-   - **Access policies**: add or create a policy with action **Allow** and rule **Emails** set to your own email address. All applications are deny-by-default, so without an Allow policy nobody gets in.
-   - **Identity providers**: keep **One-time PIN** (the default). Leave "Apply instant authentication" off unless you use only one provider.
-   - **Session Duration**: how long before Cloudflare asks you to log in again (for example 24 hours).
-   - Select **Create**.
+2. Go to **Access controls → Applications → Create new application**. On the **Self-hosted and private** tab choose **Public DNS** (it protects a hostname and path on a domain in your account). The **Workers** option and the "Add Workers" destination protect a Worker as a whole, which is not what you want here. Then fill in:
+   - **Destinations → Public hostnames**: *Subdomain* `files`, *Domain* your domain (for example `yourdomain.com`), *Path* `_ui*`. This covers `/_ui` and everything under it. If the form rejects the wildcard, add two public hostnames: `_ui` and `_ui/*`.
+   - **Access policies → Create new policy**: action **Allow**, rule **Emails** set to your own email address. Policies are deny-by-default, so with no policy nobody gets in, not even you.
+   - **Authentication → identity providers**: pick **One-time PIN** (a code sent to your email, nothing to set up in Google). Avoid a Google or GitHub login method unless its OAuth client is working: if the client was deleted, login fails with `Error 401: deleted_client`. "Apply instant authentication" is fine when only one provider is selected.
+   - **Session Duration** (under additional settings, if shown): how long before Cloudflare asks you to log in again (for example 24 hours).
+   - Save the application.
 3. Copy the application's **Application Audience (AUD) Tag**: **Access controls → Applications → Configure** on your application, then look under **Basic information** or **Additional settings** (the tab name differs between dashboard versions). The tag does not change unless you delete and recreate the application.
 4. Set these Worker variables: `AUTH_MODE` = `access`, `ACCESS_TEAM_DOMAIN` = `<team>.cloudflareaccess.com`, `ACCESS_AUD` = the AUD tag. `UI_PASSWORD` and `SESSION_SECRET` are not used in this mode.
-5. Test it:
+5. Test it. A good order is to test Access first, **before** step 4:
    - Open a public file URL in a private window. It must still open without any login.
-   - Open `/_ui/` in a private window. You should land on the Cloudflare login page and then in the UI.
+   - Open `/_ui/` in a private window. You should land on the Cloudflare Access login page first. With `AUTH_MODE` still `password`, the Worker's own password page comes after it. That proves Access is on the right path.
+   - Then do step 4. After that, a single Access login opens the UI.
    - **Log out** in the UI sends you to Cloudflare's logout page.
 
 These steps follow the Cloudflare documentation as of December 2026. Nothing here was tried on a real account, and menu names change often, so if a label differs, follow the closest one.
+
+**Access sits in front of the Worker.** While the Access application exists, `/_ui*` needs the Access login no matter what `AUTH_MODE` says. `AUTH_MODE=password` does not turn Access off; you would log in twice. To use only the password, delete or disable the Access application.
 
 **Why it stays safe:** in access mode the Worker does not just assume Access is in front of it. It checks the signed token Access attaches (signature, issuer, audience, expiry). If the Access path is mistyped or bypassed, the UI shows "Access denied" instead of opening.
 
 **Troubleshooting**
 - "Access denied" after you logged in: check `ACCESS_AUD` and `ACCESS_TEAM_DOMAIN`, and that the application covers `/_ui*` on the same hostname the Worker uses.
 - "UI is not configured": `ACCESS_TEAM_DOMAIN` or `ACCESS_AUD` is missing.
+- Google error page with `Error 401: deleted_client`: the Google login method behind the application uses an OAuth client that no longer exists. Switch the application to **One-time PIN**, or recreate the client and update the login method.
 - To go back to the password: set `AUTH_MODE` to `password` (or delete it) and set `UI_PASSWORD` and `SESSION_SECRET`.
 
 ## Troubleshooting: "Server misconfigured"
